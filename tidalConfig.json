@@ -1,0 +1,15 @@
+{
+  "clientId": "",
+  "clientSecret": "",
+  "useBuiltInClient": true,
+  "loginFlow": "auto",
+  "redirect": {
+    "scheme": "http",
+    "host": "127.0.0.1",
+    "port": 53682,
+    "path": "/callback"
+  },
+  "scopes": ["r_usr", "w_usr", "w_sub"],
+  "loginWindow": "auto",
+  "autoOpenLogin": true
+}

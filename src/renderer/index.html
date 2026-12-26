@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://resources.tidal.com https://*.tidal.com; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+  />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NoxGet</title>
+  <link rel="stylesheet" href="./fonts/inter.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="auth-pending">
+  <!-- Application header with brand and TIDAL auth indicator -->
+  <header class="titlebar">
+    <div class="app-brand">
+      <img class="app-brand-icon" src="../../assets/icon.png" alt="" aria-hidden="true" />
+      <span class="app-brand-wordmark">
+        <span class="app-brand-prefix">Nox</span>
+        <span class="app-brand-accent">Get</span>
+      </span>
+    </div>
+    <span class="titlebar-divider"></span>
+    <div id="tidal-auth-indicator" class="auth-status unauthenticated" title="TIDAL">
+      <span class="auth-status-label">TIDAL</span>
+      <span class="auth-status-dot"></span>
+    </div>
+    <div class="window-controls">
+      <button type="button" id="btn-win-min" class="window-control-btn window-minimize" aria-label="Minimize">
+        <svg viewBox="0 0 10 1" width="10" height="1">
+          <line x1="0" y1="0.5" x2="10" y2="0.5" stroke="currentColor" stroke-width="1"></line>
+        </svg>
+      </button>
+      <button type="button" id="btn-win-max" class="window-control-btn window-maximize" aria-label="Maximize">
+        <svg class="icon-maximize" viewBox="0 0 10 10" width="10" height="10">
+          <rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1"></rect>
+        </svg>
+        <svg class="icon-restore hidden" viewBox="0 0 10 10" width="10" height="10">
+          <rect x="0.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1"></rect>
+          <polyline points="2.5,2.5 2.5,0.5 9.5,0.5 9.5,7.5 7.5,7.5" fill="none" stroke="currentColor" stroke-width="1"></polyline>
+        </svg>
+      </button>
+      <button type="button" id="btn-win-close" class="window-control-btn window-close" aria-label="Close">
+        <svg viewBox="0 0 10 10" width="10" height="10">
+          <line x1="1" y1="1" x2="9" y2="9" stroke="currentColor" stroke-width="1.1"></line>
+          <line x1="9" y1="1" x2="1" y2="9" stroke="currentColor" stroke-width="1.1"></line>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Left vertical menu -->
+    <aside class="sidebar">
+      <button
+        id="btn-search"
+        class="nav-btn active"
+        type="button"
+        aria-label="Search"
+        title="Search"
+      >
+        <svg viewBox="0 0 24 24">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+      </button>
+
+      <button
+        id="btn-downloads"
+        class="nav-btn"
+        type="button"
+        aria-label="Downloads"
+        title="Downloads"
+      >
+        <svg viewBox="0 0 24 24">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+        <span id="nav-downloads-dot" class="nav-status-dot hidden" aria-hidden="true"></span>
+      </button>
+
+      <button
+        id="btn-settings"
+        class="nav-btn"
+        type="button"
+        aria-label="Settings"
+        title="Settings"
+      >
+        <svg viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+
+      <a
+        id="sidebar-version-link"
+        class="sidebar-version"
+        href="https://github.com/OneNoxTi/NoxGet"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="NoxGet on GitHub"
+        aria-label="Open NoxGet on GitHub"
+      >v1.0.0</a>
+    </aside>
+
+    <!-- Main content area -->
+    <main class="content">
+      <!-- Welcome screen shown until the TIDAL account is connected -->
+      <section id="welcome-view" class="welcome-view hidden" aria-labelledby="welcome-title">
+        <div class="welcome-card">
+          <div class="welcome-logo" aria-hidden="true">
+            <img src="../../assets/icon.png" alt="" />
+          </div>
+
+          <h1 id="welcome-title" class="welcome-title">NoxGet</h1>
+          <p class="welcome-description">
+            Advanced desktop client for TIDAL. Browse the catalog and download lossless audio in high-fidelity FLAC quality
+          </p>
+
+          <div class="welcome-requirement">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="10" width="16" height="11" rx="2"></rect>
+              <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+            </svg>
+            <span>
+              Please sign in with your TIDAL account to continue
+            </span>
+          </div>
+
+          <div class="welcome-actions">
+            <button
+              type="button"
+              id="btn-welcome-login"
+              class="welcome-login-btn"
+              title="Sign in with TIDAL"
+              aria-label="Sign in with TIDAL"
+              data-idle-label="Sign in with TIDAL"
+              data-busy-label="Waiting for TIDAL..."
+              data-idle-text="Sign in with TIDAL"
+              data-busy-text="Waiting for TIDAL..."
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
+                <polyline points="10 17 15 12 10 7"></polyline>
+                <line x1="15" y1="12" x2="3" y2="12"></line>
+              </svg>
+              <span data-login-label>Sign in with TIDAL</span>
+            </button>
+
+          </div>
+        </div>
+      </section>
+
+      <!-- Search page: top search bar + release info below -->
+      <section id="search-view" class="search-panel">
+        <div class="search-header-row">
+          <div class="nav-history-buttons">
+            <button
+              type="button"
+              id="btn-nav-back"
+              class="nav-history-btn"
+              aria-label="Go Back"
+              title="Go Back"
+              disabled
+            >
+              <svg viewBox="0 0 24 24">
+                <polyline points="15 18 9 12 15 6"></polyline>
+              </svg>
+            </button>
+            <button
+              type="button"
+              id="btn-nav-forward"
+              class="nav-history-btn"
+              aria-label="Go Forward"
+              title="Go Forward"
+              disabled
+            >
+              <svg viewBox="0 0 24 24">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+            <button
+              type="button"
+              id="btn-nav-home"
+              class="nav-history-btn"
+              aria-label="Home"
+              title="Home"
+            >
+              <svg viewBox="0 0 24 24">
+                <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+                <polyline points="9 22 9 12 15 12 15 22"></polyline>
+              </svg>
+            </button>
+          </div>
+
+          <div class="search-bar-wrapper">
+            <form id="search-form" class="search-bar">
+              <div class="search-input-container">
+                <input
+                  id="search-url-input"
+                  class="search-input"
+                  type="text"
+                  placeholder="Search TIDAL..."
+                  aria-label="Search TIDAL"
+                  autocomplete="off"
+                />
+                <button
+                  type="button"
+                  id="btn-search-action"
+                  class="search-action-btn"
+                  aria-label="Search or Clear"
+                >
+                  <svg class="submit-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                  </svg>
+                  <svg class="clear-icon hidden" viewBox="0 0 24 24">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                </button>
+              </div>
+            </form>
+            <div id="search-suggestions" class="search-suggestions hidden"></div>
+          </div>
+        </div>
+
+        <!-- Home screen: artists opened last, filled from localStorage -->
+        <section id="recent-artists-section" class="recent-artists hidden">
+          <div class="recent-artists-header">
+            <h2 class="recent-artists-title">Recent artists</h2>
+            <button
+              type="button"
+              id="btn-clear-recent-artists"
+              class="btn-clear-history recent-artists-clear hidden"
+              title="Clear recent artists"
+              aria-label="Clear recent artists"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 6.5 6 6.5 20 6.5"></polyline>
+                <path d="M18.5 6.5v12a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5v-12"></path>
+                <path d="M9 6.5V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1.5"></path>
+                <line x1="10" y1="10.5" x2="10" y2="16.5"></line>
+                <line x1="14" y1="10.5" x2="14" y2="16.5"></line>
+              </svg>
+            </button>
+          </div>
+          <div id="recent-artists-grid" class="recent-artists-grid"></div>
+        </section>
+
+        <!-- Release (Album) view -->
+        <div id="album-result" class="album-container hidden">
+          <!-- Tracklist section (single or multi-disc cards) -->
+          <div id="tracklists-container" class="tracklists-wrapper"></div>
+        </div>
+
+        <!-- Artist view -->
+        <div id="artist-view" class="artist-panel hidden">
+          <!-- Artist header card -->
+          <div class="artist-header-card">
+            <div class="artist-photo-wrap">
+              <img id="artist-photo" class="artist-photo hidden" alt="" />
+            </div>
+            <div class="artist-meta">
+              <div class="artist-top-block">
+                <div class="artist-title-block">
+                  <h1 id="artist-name" class="artist-name"></h1>
+                </div>
+              </div>
+              <div id="artist-facts" class="artist-header-facts"></div>
+            </div>
+          </div>
+
+          <!-- Artist tabs: Albums, EPs, Singles, Fans Also Like -->
+          <div class="artist-tabs-bar" id="artist-tabs-bar">
+            <button type="button" class="artist-tab-btn active" data-tab="albums">
+              <span>Album</span>
+              <span class="artist-tab-count">0</span>
+            </button>
+            <button type="button" class="artist-tab-btn" data-tab="eps">
+              <span>EP</span>
+              <span class="artist-tab-count">0</span>
+            </button>
+            <button type="button" class="artist-tab-btn" data-tab="singles">
+              <span>Single</span>
+              <span class="artist-tab-count">0</span>
+            </button>
+            <button type="button" class="artist-tab-btn hidden" data-tab="similar">
+              <span>Fans Also Like</span>
+            </button>
+          </div>
+
+          <!-- Tab contents -->
+          <div class="artist-tab-content">
+            <div id="artist-discography" class="artist-discography-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings page: TIDAL account authorization -->
+      <section id="settings-view" class="view-panel settings-panel hidden">
+        <div class="view-header settings-header">
+          <div class="settings-header-title">
+            <h2 class="view-title">Settings</h2>
+          </div>
+        </div>
+
+        <!-- Account Section: TIDAL account -->
+        <div class="settings-section" id="account-section">
+          <div class="settings-section-header">
+            <h3 class="section-title settings-section-title">Account</h3>
+          </div>
+
+          <div class="account-list">
+            <!-- TIDAL account -->
+            <div class="account-block">
+              <!-- Account info block (shown when signed in) -->
+              <div id="account-info" class="account-info hidden">
+                <div class="account-head">
+                  <div id="account-avatar" class="account-avatar account-platform-mark tidal" title="TIDAL account" aria-label="TIDAL">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                      <path d="M4 4L0 8l4 4 4-4zm8 0L8 8l4 4 4-4zm8 0l-4 4 4 4 4-4zm-8 8l-4 4 4 4 4-4z"></path>
+                    </svg>
+                  </div>
+                  <div class="account-head-text">
+                    <div class="account-name-row">
+                      <span id="account-name" class="account-name"></span>
+                      <button type="button" id="btn-logout" class="btn-logout hidden" title="Log Out" aria-label="Log Out">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                          <polyline points="16 17 21 12 16 7"></polyline>
+                          <line x1="21" y1="12" x2="9" y2="12"></line>
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <span class="account-divider" aria-hidden="true"></span>
+
+                <div class="account-facts">
+                  <div class="account-fact-item">
+                    <span class="fact-label account-fact-label">Subscription</span>
+                    <span class="fact-value account-fact-value" id="account-quality">—</span>
+                  </div>
+                  <div class="account-fact-item">
+                    <span class="fact-label account-fact-label">User ID</span>
+                    <span class="fact-value account-fact-value" id="account-user-id">—</span>
+                  </div>
+                  <div class="account-fact-item">
+                    <span class="fact-label account-fact-label">Country</span>
+                    <span class="fact-value account-fact-value" id="account-country">—</span>
+                  </div>
+                  <div class="account-fact-item">
+                    <span class="fact-label account-fact-label">Valid Until</span>
+                    <span class="fact-value account-fact-value" id="account-valid-until">—</span>
+                  </div>
+                  <div class="account-fact-item">
+                    <span class="fact-label account-fact-label">Session Refreshed</span>
+                    <span class="fact-value account-fact-value" id="account-refreshed">—</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Shown when signed out -->
+              <div id="account-signed-out" class="account-signed-out">
+                <div class="account-signed-out-row">
+                  <div class="account-avatar account-platform-mark tidal" title="TIDAL account" aria-label="TIDAL">
+                    <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor" aria-hidden="true">
+                      <path d="M4 4L0 8l4 4 4-4zm8 0L8 8l4 4 4-4zm8 0l-4 4 4 4 4-4zm-8 8l-4 4 4 4 4-4z"></path>
+                    </svg>
+                  </div>
+                  <button
+                    type="button"
+                    id="btn-login"
+                    class="btn-login"
+                    title="Sign in to TIDAL"
+                    aria-label="Sign in to TIDAL"
+                    data-idle-label="Sign in to TIDAL"
+                    data-busy-label="Waiting for TIDAL..."
+                    data-idle-text="Sign in to TIDAL"
+                    data-busy-text="Waiting for TIDAL..."
+                  >
+                    <span class="account-signed-out-text" data-login-label>Sign in to TIDAL</span>
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
+                      <polyline points="10 17 15 12 10 7"></polyline>
+                      <line x1="15" y1="12" x2="3" y2="12"></line>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- Download Section -->
+        <div class="settings-section">
+          <div class="settings-section-header">
+            <h3 class="section-title settings-section-title">Download directory</h3>
+          </div>
+
+          <div class="settings-download-field">
+
+            <div class="settings-hint">
+              Select a default folder, or leave blank to choose one on each download
+            </div>
+
+            <div class="dir-picker-row">
+              <div id="download-dir-wrap" class="dir-display-wrap dir-display-clickable" role="button" tabindex="0" title="Click to choose download directory">
+                <div id="download-dir-display" class="dir-display empty" title="Click to choose download directory">
+                  Not set (prompt each time)
+                </div>
+                <div class="dir-actions">
+                  <button type="button" id="btn-clear-dir" class="btn-dir btn-dir-clear" title="Clear directory" aria-label="Clear directory" disabled>
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="18" y1="6" x2="6" y2="18"></line>
+                      <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-subhint">
+              <span class="tip-icon" title="Tip">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="#e5b80b">
+                  <path d="M12 2a7 7 0 0 0-7 7c0 2.38 1.19 4.47 3 5.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26c1.81-1.27 3-3.36 3-5.74a7 7 0 0 0-7-7zM9 21a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-1H9v1z"/>
+                </svg>
+              </span>
+              Hold <span class="tip-key">Ctrl</span> while clicking a download button to pick a folder manually
+            </div>
+          </div>
+        </div>
+
+        <!-- Folder & Track Structure Section -->
+        <div class="settings-section">
+          <div class="settings-section-header">
+            <h3 class="section-title settings-section-title">Download naming templates</h3>
+          </div>
+
+          <div class="settings-download-field">
+            <div class="settings-hint">
+              Type tag names with autocomplete to customize the folder and track naming templates
+            </div>
+
+            <div class="settings-subhint">
+              <span class="tip-icon" title="Tip">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="#e5b80b">
+                  <path d="M12 2a7 7 0 0 0-7 7c0 2.38 1.19 4.47 3 5.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26c1.81-1.27 3-3.36 3-5.74a7 7 0 0 0-7-7zM9 21a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-1H9v1z"/>
+                </svg>
+              </span>
+              Right-click a tag to remove it from the template
+            </div>
+
+            <div class="folder-builder-group">
+              <div class="folder-field-label">Album</div>
+              <div class="dir-picker-row folder-template-row">
+                <div class="folder-builder-main">
+                  <div class="cover-filename-input-wrap folder-template-input-wrap">
+                    <div
+                      id="folder-builder-track"
+                      class="folder-template-editor"
+                      contenteditable="true"
+                      role="textbox"
+                      aria-label="Album naming template"
+                      aria-multiline="false"
+                      spellcheck="false"
+                      data-placeholder="%albumartist%\%year% - %album%"
+                    ></div>
+                    <button type="button" id="btn-reset-folder-template" class="btn-dir btn-reset-field" title="Reset album naming" aria-label="Reset album naming">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                        <path d="M3 3v5h5"></path>
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="folder-path-preview-row">
+                    <span class="folder-path-preview-label">Folder preview:</span>
+                    <span id="folder-path-preview" class="folder-path-preview-value"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="folder-builder-group">
+              <div class="folder-field-label">Track</div>
+              <div class="dir-picker-row folder-template-row">
+                <div class="folder-builder-main">
+                  <div class="cover-filename-input-wrap folder-template-input-wrap">
+                    <div
+                      id="track-builder-track"
+                      class="folder-template-editor"
+                      contenteditable="true"
+                      role="textbox"
+                      aria-label="Track naming template"
+                      aria-multiline="false"
+                      spellcheck="false"
+                      data-placeholder="%tracknumber% - %title%"
+                    ></div>
+                    <button type="button" id="btn-reset-track-template" class="btn-dir btn-reset-field" title="Reset track naming" aria-label="Reset track naming">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                        <path d="M3 3v5h5"></path>
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="folder-path-preview-row">
+                    <span class="folder-path-preview-label">Track preview:</span>
+                    <span id="track-path-preview" class="folder-path-preview-value"></span>
+                  </div>
+                  <details class="tags-spoiler">
+                    <summary class="folder-field-label tags-spoiler-summary">Available tags</summary>
+                    <div id="folder-tags-grid" class="folder-tags-grid"></div>
+                  </details>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Track Tags Section -->
+        <div class="settings-section">
+          <div class="settings-section-header">
+            <h3 class="section-title settings-section-title">Track tags</h3>
+          </div>
+
+          <div class="settings-download-field">
+            <div class="settings-hint">
+              Choose which tags are embedded into downloaded FLAC files
+            </div>
+
+            <div class="folder-builder-group">
+              <div class="folder-builder-main">
+                <div id="embed-tags-grid" class="folder-tags-grid"></div>
+              </div>
+              <div class="folder-builder-group">
+                <div class="folder-field-label">Artist separator</div>
+                <div class="artist-separator-row">
+                  <select
+                    id="artist-separator-select"
+                    class="artist-separator-select"
+                    title="Separator for the ARTIST and ALBUMARTIST tags"
+                    aria-label="Artist separator for ARTIST and ALBUMARTIST tags"
+                  ></select>
+                  <div class="folder-path-preview-row artist-separator-preview-row">
+                    <span class="folder-path-preview-label">Artist preview:</span>
+                    <span id="artist-separator-preview" class="folder-path-preview-value"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Album Art Quality Section -->
+        <div class="settings-section">
+          <div class="settings-section-header">
+            <h3 class="section-title settings-section-title">Album art</h3>
+          </div>
+
+          <div class="settings-download-field">
+            <div class="settings-hint">
+              Set cover art resolution for embedded FLAC tags and separate folder artwork
+            </div>
+
+            <div class="cover-art-row">
+              <div class="folder-builder-group cover-art-select-group cover-art-config-group">
+                <label
+                  class="folder-field-label"
+                  for="embed-cover-size-select"
+                  title="Cover embedded in the FLAC file"
+                >Embedded</label>
+                <div class="cover-art-control">
+                  <div id="embed-cover-size-control" class="cover-size-control">
+                    <select
+                      id="embed-cover-size-select"
+                      class="cover-size-select"
+                      title="Cover mode embedded in the FLAC file"
+                      aria-label="Cover mode embedded in the FLAC file"
+                    ></select>
+                    <input
+                      type="number"
+                      id="embed-cover-custom-size-input"
+                      class="cover-custom-size-input"
+                      min="16"
+                      max="8192"
+                      step="1"
+                      inputmode="numeric"
+                      placeholder="1280"
+                      title="Custom embedded cover size in pixels (longest side)"
+                      aria-label="Custom embedded cover size in pixels"
+                    />
+                    <span class="cover-custom-size-unit">px</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="folder-builder-group cover-art-select-group cover-art-config-group">
+                <label
+                  class="folder-field-label"
+                  for="save-cover-size-select"
+                  title="Cover saved as a separate file in the release folder"
+                >External</label>
+                <div class="cover-art-control">
+                  <div id="save-cover-size-control" class="cover-size-control">
+                    <select
+                      id="save-cover-size-select"
+                      class="cover-size-select"
+                      title="Cover mode saved to the release folder"
+                      aria-label="Cover mode saved to the release folder"
+                    ></select>
+                    <input
+                      type="number"
+                      id="save-cover-custom-size-input"
+                      class="cover-custom-size-input"
+                      min="16"
+                      max="8192"
+                      step="1"
+                      inputmode="numeric"
+                      placeholder="1280"
+                      title="Custom external cover size in pixels (longest side)"
+                      aria-label="Custom external cover size in pixels"
+                    />
+                    <span class="cover-custom-size-unit">px</span>
+                  </div>
+                </div>
+              </div>
+
+              <div id="cover-filename-group" class="folder-builder-group cover-filename-group">
+                <label class="folder-field-label" for="cover-filename-input">File name</label>
+                <div class="dir-picker-row cover-filename-row">
+                  <div class="cover-filename-input-wrap">
+                    <input
+                      type="text"
+                      id="cover-filename-input"
+                      class="cover-filename-input"
+                      placeholder="Cover"
+                      spellcheck="false"
+                      autocomplete="off"
+                    />
+                    <span class="cover-filename-ext">.jpg</span>
+                    <button type="button" id="btn-reset-cover-filename" class="btn-dir btn-reset-field cover-filename-reset" title="Reset cover file name" aria-label="Reset cover file name">
+                      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                        <path d="M3 3v5h5"></path>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </section>
+      <section id="downloads-view" class="view-panel downloads-panel hidden">
+        <div class="view-header downloads-header">
+          <div class="downloads-header-title">
+            <h2 class="view-title">Downloads</h2>
+          </div>
+          <button
+            type="button"
+            id="btn-clear-downloads"
+            class="btn-clear-history hidden"
+            title="Clear completed downloads"
+            aria-label="Clear completed downloads"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 6.5 6 6.5 20 6.5"></polyline>
+              <path d="M18.5 6.5v12a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5v-12"></path>
+              <path d="M9 6.5V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1.5"></path>
+              <line x1="10" y1="10.5" x2="10" y2="16.5"></line>
+              <line x1="14" y1="10.5" x2="14" y2="16.5"></line>
+            </svg>
+          </button>
+        </div>
+        <div id="downloads-container" class="downloads-container"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast-notification" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Main Renderer Module -->
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

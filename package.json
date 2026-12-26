@@ -1,0 +1,95 @@
+{
+  "name": "noxget",
+  "version": "1.0.0",
+  "description": "Desktop TIDAL client for Electron: search, discography and FLAC downloads",
+  "main": "src/main/index.js",
+  "private": true,
+  "scripts": {
+    "start": "node -e \"delete process.env.ELECTRON_RUN_AS_NODE; require('node:child_process').spawn(require('electron'), ['.'], { stdio: 'inherit', windowsHide: false }).on('exit', c => process.exit(c ?? 0))\"",
+    "dev": "node -e \"delete process.env.ELECTRON_RUN_AS_NODE; require('node:child_process').spawn(require('electron'), ['.', '--dev'], { stdio: 'inherit', windowsHide: false }).on('exit', c => process.exit(c ?? 0))\"",
+    "build": "electron-builder --win --x64"
+  },
+  "keywords": [
+    "electron",
+    "desktop",
+    "tidal",
+    "music"
+  ],
+  "author": "OneNox",
+  "license": "MIT",
+  "build": {
+    "appId": "com.onenox.noxget",
+    "productName": "NoxGet",
+    "copyright": "Copyright © 2026 OneNox",
+    "asar": true,
+    "electronLanguages": [
+      "en-US",
+      "ru",
+      "es",
+      "fr",
+      "de",
+      "pt-BR",
+      "it",
+      "ja",
+      "ko",
+      "zh-CN",
+      "zh-TW",
+      "ar"
+    ],
+    "asarUnpack": [
+      "node_modules/@ffmpeg-installer/**"
+    ],
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "assets/icon.png",
+      "src/**/*",
+      "tidalConfig.json",
+      "package.json",
+      "!**/*.map",
+      "!node_modules/**/*.md",
+      "!node_modules/**/*.ts",
+      "!node_modules/**/*~",
+      "!node_modules/**/.env",
+      "!node_modules/**/.npmrc",
+      "!node_modules/**/.vscode/**",
+      "!node_modules/**/.github/**",
+      "!node_modules/**/tsconfig.json",
+      "!node_modules/**/{test,tests,__tests__,example,examples,docs,doc,coverage}/**/*"
+    ],
+    "win": {
+      "icon": "assets/icon.png",
+      "artifactName": "${productName}-${version}-win-${arch}-Setup.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "NoxGet",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "fluent-ffmpeg": "^2.1.3",
+    "selfsigned": "^5.5.0",
+    "xml2js": "^0.6.2"
+  }
+}
