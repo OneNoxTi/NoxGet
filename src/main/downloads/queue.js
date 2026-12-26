@@ -6,6 +6,9 @@ const {
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   DownloadRateLimiter,
 } = require('./rateLimiter');
+const { createLogger } = require('../logger');
+
+const logger = createLogger('queue');
 
 const MAX_JOB_TRACKS = 500;
 const QUALITY_SLOT_MARKER = '__NOXGET_QUALITY__';
@@ -14,8 +17,17 @@ const QUALITY_SLOT_MARKER = '__NOXGET_QUALITY__';
 // how many segment requests leave the app together.
 const DEFAULT_TRACK_CONCURRENCY = 2;
 const MAX_TRACK_CONCURRENCY = 3;
+// A track that failed is downloaded again once its release has been walked to
+// the end: one initial attempt plus up to this many retries.
+const MAX_TRACK_RETRIES = 5;
+// Skips that no retry can fix: TIDAL only serves a lossy or preview stream.
+const PERMANENT_TRACK_FAILURE_CODES = new Set(['LOSSY_STREAM_DISABLED', 'PREVIEW_ONLY']);
 
 function noop() {}
+
+function isPermanentTrackFailure(code) {
+  return PERMANENT_TRACK_FAILURE_CODES.has(String(code || ''));
+}
 
 function clampPercent(value) {
   const numeric = Number(value);
@@ -238,6 +250,7 @@ class DownloadQueue {
     releaseGapMs = DEFAULT_RELEASE_GAP_MS,
     rateLimitBackoffMs = DEFAULT_RATE_LIMIT_BACKOFF_MS,
     trackConcurrency = DEFAULT_TRACK_CONCURRENCY,
+    maxTrackRetries = MAX_TRACK_RETRIES,
     getThrottleCount = null,
     delayFn = undefined,
   } = {}) {
@@ -262,6 +275,10 @@ class DownloadQueue {
     this.trackConcurrency = Number.isFinite(requestedConcurrency)
       ? Math.min(MAX_TRACK_CONCURRENCY, Math.max(1, requestedConcurrency))
       : DEFAULT_TRACK_CONCURRENCY;
+    const requestedRetries = Math.round(Number(maxTrackRetries));
+    this.maxTrackRetries = Number.isFinite(requestedRetries)
+      ? Math.min(MAX_TRACK_RETRIES, Math.max(0, requestedRetries))
+      : MAX_TRACK_RETRIES;
     // Reads how many throttled answers the transport has seen; a delta across a
     // track widens the pacing even when the track itself recovered from the 429.
     this.getThrottleCount = typeof getThrottleCount === 'function' ? getThrottleCount : null;
@@ -442,6 +459,9 @@ class DownloadQueue {
       if (runtime) {
         runtime.percents.delete(targetTrackId);
         runtime.states.delete(targetTrackId);
+        // A track removed from the job waits for no retry any more.
+        runtime.failures?.delete(targetTrackId);
+        runtime.retries?.delete(targetTrackId);
         this._syncJobPercent(this.activeJob, runtime);
       }
 
@@ -715,28 +735,45 @@ class DownloadQueue {
       activeTrackIds: new Set(),
       percents: new Map(),
       states: new Map(),
+      // Tracks that failed and may still be retried, plus the retries each used.
+      failures: new Map(),
+      retries: new Map(),
     };
     this._jobRuntime.set(job, runtime);
 
-    let succeeded = 0;
     let lastThrottled = false;
-    let nextIndex = 0;
+    // Items waiting for a worker: the first pass walks the release in order, a
+    // retry pass walks only the tracks that failed. Items are tracked by
+    // identity, so adding or removing tracks mid-run keeps the list honest.
+    const pending = [...job.items];
+    const queuedItems = new Set(job.items);
 
-    const takeNextIndex = () => {
-      if (job.cancel || this.shuttingDown) return -1;
-      if (nextIndex >= job.items.length) return -1;
-      const index = nextIndex;
-      nextIndex += 1;
-      return index;
+    const appendMergedItems = () => {
+      for (const item of job.items) {
+        if (!queuedItems.has(item)) {
+          queuedItems.add(item);
+          pending.push(item);
+        }
+      }
+    };
+
+    const takeNextItem = () => {
+      if (job.cancel || this.shuttingDown) return null;
+      appendMergedItems();
+      for (;;) {
+        const item = pending.shift();
+        if (!item) return null;
+        // A track removed from the job while it waited is not downloaded.
+        if (job.items.includes(item)) return item;
+      }
     };
 
     const worker = async () => {
       for (;;) {
-        const index = takeNextIndex();
-        if (index === -1) return;
+        const item = takeNextItem();
+        if (!item) return;
 
-        const outcome = await this._runTrack(job, runtime, index);
-        if (outcome.completed) succeeded += 1;
+        const outcome = await this._runTrack(job, runtime, item);
         if (outcome.throttled) lastThrottled = true;
         // The pause after a track belongs to the pacer: it widens after a 429 and
         // walks back to its base while the tracks keep coming clean.
@@ -746,14 +783,15 @@ class DownloadQueue {
           this.rateLimiter.noteClean();
         }
         if (job.cancel || this.shuttingDown) return;
-        // Nothing left to pace: the release gap takes over from here.
-        if (nextIndex >= job.items.length) return;
+        appendMergedItems();
+        // Nothing left to pace: the release gap - or the retry pass - follows.
+        if (pending.length === 0) return;
 
         const pauseMs = this.rateLimiter.trackPauseMs(job, { throttled: outcome.throttled });
         if (pauseMs > 0 && !outcome.failed) {
           this._emit('track_pause', job, {
             pauseMs,
-            nextTrackIndex: nextIndex,
+            nextTrackIndex: job.progress.currentTrackIndex,
           });
         }
         const waited = await this.rateLimiter.wait(
@@ -766,11 +804,20 @@ class DownloadQueue {
 
     try {
       for (;;) {
-        const remaining = Math.max(1, job.items.length - nextIndex);
+        const remaining = Math.max(1, pending.length);
         const workers = Math.max(1, Math.min(this.trackConcurrency, remaining));
         await Promise.all(Array.from({ length: workers }, () => worker()));
+        if (job.cancel || this.shuttingDown) break;
         // A release grows while it downloads: tracks merged in get picked up here.
-        if (job.cancel || this.shuttingDown || nextIndex >= job.items.length) break;
+        appendMergedItems();
+        if (pending.length > 0) continue;
+        // The whole release has been walked: its failed tracks get another go,
+        // exactly like pressing "download" on the release once more.
+        const retries = this._takeFailedTracksForRetry(job, runtime);
+        if (retries.length === 0) break;
+        if (!(await this._waitBeforeRetryPass(job, { throttled: lastThrottled }))) break;
+        lastThrottled = false;
+        pending.push(...retries);
       }
     } finally {
       this._jobRuntime.delete(job);
@@ -785,10 +832,15 @@ class DownloadQueue {
     }
 
     const total = job.items.length;
+    const completedCount = job.items.filter((item) =>
+      job.progress.completedTrackIds.includes(String(item.trackId)),
+    ).length;
+
     if (job.type === 'track' && total === 1) {
-      if (succeeded === 1) {
+      if (completedCount === 1) {
         job.status = 'completed';
         job.progress.percent = 100;
+        job.error = '';
         job.completedAt = job.completedAt || Date.now();
       } else {
         job.status = 'failed';
@@ -797,26 +849,99 @@ class DownloadQueue {
       return;
     }
 
-    if (succeeded === total) {
+    if (completedCount === total) {
       job.status = 'completed';
       job.progress.percent = 100;
+      job.error = '';
       job.completedAt = Date.now();
       this._emit('album_completed', job);
     } else {
-      job.status = succeeded > 0 ? 'completed_with_errors' : 'failed';
+      job.status = completedCount > 0 ? 'completed_with_errors' : 'failed';
       job.error = job.error || `${job.failedTracks.length} track(s) failed`;
       job.finishedAt = Date.now();
       this._emit('album_failed', job);
     }
   }
 
+  // A retry pass starts the way pressing "download" on the release again would:
+  // after the release gap, widened when the CDN pushed back.
+  async _waitBeforeRetryPass(job, { throttled = false } = {}) {
+    const gapMs = this.rateLimiter.releasePauseMs(job, { throttled });
+    if (gapMs <= 0) return true;
+    this._emit('release_pause', job, { pauseMs: gapMs });
+    const waited = await this.rateLimiter.wait(
+      gapMs,
+      () => job.cancel || this.shuttingDown,
+    );
+    return Boolean(waited);
+  }
+
+  // A failure that will not be retried any more: it is reported to the UI at
+  // once and becomes part of the job's verdict.
+  _recordTrackFailure(job, failure) {
+    job.failedTracks.push(failure);
+    job.error = failure.error || job.error;
+    if (job.type === 'track' && job.items.length === 1) {
+      job.status = 'failed';
+    }
+    this._emit('track_failed', job, {
+      trackId: failure.trackId,
+      error: failure.error,
+      code: failure.code || null,
+    });
+  }
+
+  // The release has been walked to the end: every track that failed gets another
+  // go, while the retries of others hold. A track whose attempts ran out is
+  // reported as failed for good; a track removed from the job is dropped.
+  _takeFailedTracksForRetry(job, runtime) {
+    const failures = runtime.failures;
+    if (!failures || failures.size === 0) return [];
+    const retryItems = [];
+    const settled = [];
+    for (const [trackId, failure] of failures) {
+      const item = job.items.find((entry) => String(entry.trackId) === trackId);
+      if (!item) continue;
+      const usedRetries = runtime.retries.get(trackId) || 0;
+      if (usedRetries >= this.maxTrackRetries) {
+        settled.push(failure);
+        continue;
+      }
+      runtime.retries.set(trackId, usedRetries + 1);
+      runtime.percents.set(trackId, 0);
+      runtime.states.set(trackId, 'preparing');
+      retryItems.push(item);
+    }
+    failures.clear();
+    for (const failure of settled) {
+      this._recordTrackFailure(job, failure);
+    }
+    if (retryItems.length === 0) return [];
+
+    job.progress.trackPercents = Object.fromEntries(runtime.percents);
+    this._syncJobPercent(job, runtime);
+    for (const item of retryItems) {
+      const trackId = String(item.trackId);
+      this._emit('track_retry', job, {
+        trackId,
+        attempt: runtime.retries.get(trackId) || 1,
+        maxRetries: this.maxTrackRetries,
+      });
+    }
+    logger.info(
+      `Retrying ${retryItems.length} failed track(s) of "${job.title}" ` +
+        `(up to ${this.maxTrackRetries} attempts each).`,
+    );
+    return retryItems;
+  }
+
   // Runs one track of the job and reports how it ended for the pacing of the next.
-  async _runTrack(job, runtime, index) {
+  async _runTrack(job, runtime, item) {
     const outcome = { completed: false, failed: false, throttled: false, observed: false };
-    const item = job.items[index];
     if (!item) return outcome;
 
     const trackId = String(item.trackId);
+    const index = job.items.indexOf(item);
     const trackTitle = item.payload?.trackTitle || item.track?.title || job.title;
     const throttleBefore = this._readThrottleCount();
 
@@ -843,7 +968,7 @@ class DownloadQueue {
         runtime.percents.set(trackId, 100);
         job.progress.completedTrackIds.push(trackId);
 
-        if (job.type === 'track' && job.items.length === 1 && index === job.items.length - 1) {
+        if (job.type === 'track' && job.items.length === 1) {
           job.status = 'completed';
           job.progress.percent = 100;
           job.completedAt = Date.now();
@@ -863,22 +988,22 @@ class DownloadQueue {
       if (!job.cancel && !this.shuttingDown) {
         outcome.failed = true;
         const message = error?.message || String(error);
+        const code = error?.code || null;
         outcome.throttled = error?.status === 429 || /\b429\b/.test(message);
-        job.failedTracks.push({
-          trackId,
-          title: trackTitle,
-          error: message,
-          code: error?.code || null,
-        });
-        job.error = message;
         runtime.percents.set(trackId, 100);
-        if (job.type === 'track' && job.items.length === 1) {
-          job.status = 'failed';
+        const failure = { trackId, title: trackTitle, error: message, code };
+        // A policy skip never succeeds on a retry, and a release only retries its
+        // failed tracks once the whole release has been walked to the end: until
+        // then the failure waits here instead of surfacing as a lost track.
+        if (isPermanentTrackFailure(code)) {
+          this._recordTrackFailure(job, failure);
+        } else {
+          runtime.failures.set(trackId, failure);
         }
         runtime.activeTrackIds.delete(trackId);
+        job.progress.trackPercents = Object.fromEntries(runtime.percents);
         this._syncCursor(job, runtime, { percent: 100, state: 'failed' });
         this._syncJobPercent(job, runtime);
-        this._emit('track_failed', job, { trackId, error: message, code: error?.code || null });
       }
     } finally {
       runtime.activeTrackIds.delete(trackId);
