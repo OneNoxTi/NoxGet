@@ -1,6 +1,6 @@
 {
   "name": "noxget",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Desktop TIDAL client for Electron: search, discography and FLAC downloads",
   "main": "src/main/index.js",
   "private": true,

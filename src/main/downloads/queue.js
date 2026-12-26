@@ -990,19 +990,27 @@ class DownloadQueue {
         const message = error?.message || String(error);
         const code = error?.code || null;
         outcome.throttled = error?.status === 429 || /\b429\b/.test(message);
-        runtime.percents.set(trackId, 100);
+        const permanent = isPermanentTrackFailure(code);
         const failure = { trackId, title: trackTitle, error: message, code };
         // A policy skip never succeeds on a retry, and a release only retries its
         // failed tracks once the whole release has been walked to the end: until
         // then the failure waits here instead of surfacing as a lost track.
-        if (isPermanentTrackFailure(code)) {
+        if (permanent) {
           this._recordTrackFailure(job, failure);
         } else {
           runtime.failures.set(trackId, failure);
         }
+        // Nothing of this track is on disk: it holds no progress and its row waits
+        // for the retry pass instead of reading as a failure. A skip that will not
+        // be retried keeps its share through `failedTracks`.
+        runtime.percents.set(trackId, 0);
         runtime.activeTrackIds.delete(trackId);
         job.progress.trackPercents = Object.fromEntries(runtime.percents);
-        this._syncCursor(job, runtime, { percent: 100, state: 'failed' });
+        this._syncCursor(
+          job,
+          runtime,
+          permanent ? { percent: 0, state: 'failed' } : { percent: 0, state: 'pending' },
+        );
         this._syncJobPercent(job, runtime);
       }
     } finally {
@@ -1042,8 +1050,10 @@ class DownloadQueue {
     }
   }
 
-  // Job percentage: every finished track counts as one, a track in flight counts
-  // by how far it got, and the bar never slides backwards.
+  // Job percentage: a finished track counts as one, a track in flight by how far
+  // it got, and a failure that is settled for good counts as one. A track waiting
+  // for its retry holds nothing yet, so the bar steps back by its share instead of
+  // sitting at the end while the release downloads that track again.
   _syncJobPercent(job, runtime) {
     const total = Math.max(1, job.items.length);
     const failedIds = new Set(
@@ -1060,8 +1070,7 @@ class DownloadQueue {
       }
       done += Math.min(1, Math.max(0, (runtime.percents.get(id) || 0) / 100));
     }
-    const percent = Math.min(99, Math.round((done / total) * 100));
-    job.progress.percent = Math.max(Number(job.progress.percent) || 0, percent);
+    job.progress.percent = Math.min(99, Math.round((done / total) * 100));
   }
 
   _readThrottleCount() {

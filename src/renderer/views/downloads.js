@@ -561,6 +561,11 @@ function getActiveTrackStatus(job, trackId, completedRelease = null) {
       const isCurrentTrack = currentTrackId === idStr || (!currentTrackId && isOnlyTrack);
 
       if (isCurrentTrack) {
+        // A track that failed and waits for its retry pass is not being fetched
+        // right now: its row says so instead of showing a stale bar.
+        if (job?.progress?.currentTrackState === 'pending') {
+          return { state: 'pending', percent: 0, label: 'Waiting' };
+        }
         const percent = normalizeDownloadPercent(job?.progress?.currentTrackPercent);
         // A snapshot may omit `currentTrackState`; a non-zero per-track percentage
         // still proves that bytes are flowing.

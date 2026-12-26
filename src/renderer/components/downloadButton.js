@@ -124,9 +124,14 @@ export function createDownloadButton({
     if (status === 'downloading') {
       // Keep showing the overall percentage across tracks once bytes have arrived.
       const hasOverallProgress = Number(percent) > 0;
+      // A track that failed and waits for its retry holds no percentage yet, so
+      // the button keeps its spinner instead of stating 0% of the release.
+      const isWaitingForRetry = statusInfo.currentTrackState === 'pending';
       const isPreparing =
         !hasOverallProgress &&
-        (statusInfo.currentTrackState === 'preparing' || !statusInfo.currentTrackState);
+        (isWaitingForRetry ||
+          statusInfo.currentTrackState === 'preparing' ||
+          !statusInfo.currentTrackState);
 
       if (isPreparing) {
         if (currentVisualState !== 'preparing') {

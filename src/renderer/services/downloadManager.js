@@ -2758,8 +2758,8 @@ export function cancelDownload(id) {
 }
 
 // Applies one track's progress to the snapshot the UI reads. A job may run more
-// than one track at once, so the bar is the mean of every track's own progress
-// and it never slides backwards while the reports interleave.
+// than one track at once, so the bar is the mean of every track's own progress:
+// it only steps back when a track loses the share it had (its retry starts over).
 function applyJobProgress(job, progress = {}) {
   if (!job?.progress) return null;
 
@@ -2825,8 +2825,9 @@ function applyJobProgress(job, progress = {}) {
   if (items.length === 0) {
     done = Math.min(1, percent / 100);
   }
-  const aggregate = normalizeDownloadPercent(Math.min(99, (done / total) * 100));
-  job.progress.percent = Math.max(normalizeDownloadPercent(job.progress.percent), aggregate);
+  // A track waiting for its retry holds no percentage, so the bar follows the
+  // tracks instead of the highest value it ever reached.
+  job.progress.percent = normalizeDownloadPercent(Math.min(99, (done / total) * 100));
 
   return { trackId, percent };
 }
