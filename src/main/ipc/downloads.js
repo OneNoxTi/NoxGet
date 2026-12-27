@@ -40,8 +40,33 @@ function registerDownloadHandlers({
       onProgress,
     });
 
+  const applyQualityLabelToItem = (item, qualityLabel) => {
+    if (!item || !qualityLabel) return;
+    if (item.targetFilePathTemplate) {
+      const nextPath = assertSafeFile(
+        item.targetFilePathTemplate.replaceAll(QUALITY_SLOT_MARKER, qualityLabel),
+        ['.flac'],
+        'Download path',
+      );
+      item.targetFilePath = nextPath;
+      item.payload.targetFilePath = nextPath;
+    }
+    if (item.saveCoverPathTemplate) {
+      item.payload.saveCoverPath = assertSafeFile(
+        item.saveCoverPathTemplate.replaceAll(QUALITY_SLOT_MARKER, qualityLabel),
+        ['.jpg', '.jpeg', '.png'],
+        'Cover path',
+      );
+    }
+  };
+
   downloadQueue = new DownloadQueue({
     executeItem: executeDownloadPayload,
+    applyResolvedQuality: (existingJob, item) => {
+      if (existingJob?.resolvedQualityLabel) {
+        applyQualityLabelToItem(item, existingJob.resolvedQualityLabel);
+      }
+    },
     beforeJob: async (job, { signal } = {}) => {
       if (!job?.needsQualityProbe || !Array.isArray(job.items) || job.items.length === 0 || job.cancel) {
         return true;
@@ -63,23 +88,10 @@ function registerDownloadHandlers({
             'Download folder',
           );
         }
+        job.resolvedQualityLabel = qualityLabel;
+        job.resolvedAlbumDir = albumDir;
         for (const item of job.items) {
-          if (item.targetFilePathTemplate) {
-            const nextPath = assertSafeFile(
-              item.targetFilePathTemplate.replaceAll(QUALITY_SLOT_MARKER, qualityLabel),
-              ['.flac'],
-              'Download path',
-            );
-            item.targetFilePath = nextPath;
-            item.payload.targetFilePath = nextPath;
-          }
-          if (item.saveCoverPathTemplate) {
-            item.payload.saveCoverPath = assertSafeFile(
-              item.saveCoverPathTemplate.replaceAll(QUALITY_SLOT_MARKER, qualityLabel),
-              ['.jpg', '.jpeg', '.png'],
-              'Cover path',
-            );
-          }
+          applyQualityLabelToItem(item, qualityLabel);
         }
         downloadQueue.notifyJobPathsUpdated(job, { qualityLabel, albumDir });
       }

@@ -243,6 +243,7 @@ class DownloadQueue {
   constructor({
     executeItem,
     beforeJob = null,
+    applyResolvedQuality = null,
     cancelItem = noop,
     onEvent = noop,
     onProgress = noop,
@@ -260,6 +261,7 @@ class DownloadQueue {
 
     this.executeItem = executeItem;
     this.beforeJob = typeof beforeJob === 'function' ? beforeJob : null;
+    this.applyResolvedQuality = typeof applyResolvedQuality === 'function' ? applyResolvedQuality : null;
     this.cancelItem = cancelItem;
     this.onEvent = onEvent;
     this.onProgress = onProgress;
@@ -324,6 +326,7 @@ class DownloadQueue {
         }
 
         for (const item of newItems) {
+          this.applyResolvedQuality?.(existingJob, item);
           existingJob.items.push({
             ...item,
             trackIndex: existingJob.items.length,
@@ -359,6 +362,12 @@ class DownloadQueue {
           id: existingJob.id,
           queued: true,
           merged: true,
+          resolvedQualityLabel: existingJob.resolvedQualityLabel || '',
+          resolvedAlbumDir: existingJob.resolvedAlbumDir || '',
+          mergedItems: newItems.map((i) => ({
+            trackId: i.trackId,
+            targetFilePath: i.targetFilePath,
+          })),
         };
       }
     }

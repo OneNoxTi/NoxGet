@@ -5,7 +5,6 @@ import {
   clearCompletedReleases,
   hydrateCompletedReleaseArtists,
   isHistoryReleaseClearable,
-  isHistoryReleaseCompleted,
   partitionHistoryReleases,
   subscribe,
   applyKnownAlbumQuality,
@@ -1069,7 +1068,7 @@ function createHistoryCard(release) {
   const expansionKey = getHistoryExpansionKey(release);
   const downloadedTracks = Array.isArray(release.downloadedTracks) ? release.downloadedTracks : [];
   const failedTracks = Array.isArray(release.failedTracks) ? release.failedTracks : [];
-  const isCompleted = isHistoryReleaseCompleted(release);
+  const hasFailures = failedTracks.length > 0;
   const isExpanded = expandedReleaseIds.has(expansionKey);
   // A history entry may have no per-track artists; fall back to the release
   // artist unless it is a generic placeholder that would be misleading.
@@ -1081,7 +1080,7 @@ function createHistoryCard(release) {
   const card = document.createElement('div');
   card.className = `download-release-card${isExpanded ? ' is-expanded' : ''}`;
   card.dataset.albumId = albumIdStr;
-  card.dataset.state = isCompleted ? 'completed' : (failedTracks.length > 0 ? 'incomplete' : 'partial');
+  card.dataset.state = hasFailures ? 'incomplete' : 'completed';
 
   function toggleAccordion() {
     if (expandedReleaseIds.has(expansionKey)) {

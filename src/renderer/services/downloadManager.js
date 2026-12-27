@@ -1739,7 +1739,7 @@ function registerJobPlan(
 }
 
 // A single-track job can merge into a release job that is already running in main.
-function mergeJobPlan(sourceId, targetId) {
+function mergeJobPlan(sourceId, targetId, mergeResult = null) {
   const sourceKey = String(sourceId ?? '');
   const targetKey = String(targetId ?? '');
   if (!sourceKey || !targetKey || sourceKey === targetKey) return;
@@ -1751,6 +1751,13 @@ function mergeJobPlan(sourceId, targetId) {
     jobPlans.set(targetKey, source);
     return;
   }
+  const mergedItemsById = new Map(
+    (Array.isArray(mergeResult?.mergedItems) ? mergeResult.mergedItems : []).map((entry) => [
+      String(entry?.trackId),
+      entry,
+    ]),
+  );
+  const resolvedQualityLabel = String(mergeResult?.resolvedQualityLabel || '').trim();
   const normalizePrefix = (value) => String(value || '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
   const normalizedAlbumDir = normalizePrefix(target.albumDir);
   const folderPrefix = normalizedAlbumDir ? `${normalizedAlbumDir}/` : '';
@@ -1760,6 +1767,13 @@ function mergeJobPlan(sourceId, targetId) {
   const existingIds = new Set(target.items.map((item) => String(item.trackId)));
   for (const item of source.items) {
     const id = String(item.trackId);
+    const mergedEntry = mergedItemsById.get(id);
+    if (mergedEntry?.targetFilePath) {
+      item.targetFilePath = String(mergedEntry.targetFilePath);
+    }
+    if (!item.qualityLabel && resolvedQualityLabel) {
+      item.qualityLabel = resolvedQualityLabel;
+    }
     if (!inReleaseFolder(item.targetFilePath) || existingIds.has(id)) continue;
     existingIds.add(id);
     target.items.push(item);
@@ -2050,14 +2064,14 @@ export function isHistoryReleaseClearable(release) {
   return failedTracks.length === 0;
 }
 
-// Splits history entries into releases that downloaded completely and releases that still miss tracks.
+// Splits history entries into releases without errors and releases with failed tracks.
 export function partitionHistoryReleases(releases) {
   const list = Array.isArray(releases) ? releases : completedReleases;
   const completed = [];
   const incomplete = [];
   for (const release of list) {
     if (!release) continue;
-    if (isHistoryReleaseCompleted(release)) {
+    if (isHistoryReleaseClearable(release)) {
       completed.push(release);
     } else {
       incomplete.push(release);
@@ -2489,7 +2503,7 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
         notifyChange({ type: 'tracks_recorded', albumId: albumIdStr });
       }
       if (result.id && String(result.id) !== job.id) {
-        mergeJobPlan(job.id, result.id);
+        mergeJobPlan(job.id, result.id, result);
       }
     } else {
       forgetJobPlan(job.id);
@@ -2629,7 +2643,9 @@ export async function enqueueTrack(track, album = null, options = {}) {
       tracks: [effectiveTrack],
     });
     if (token.cancelled) return false;
-    const qualityLabel = hasMeasuredPair(folderPair) ? resolveFolderQualityValue(folderPair) : '';
+    const qualityLabel =
+      existingPlanForAlbum?.qualityLabel ||
+      (hasMeasuredPair(folderPair) ? resolveFolderQualityValue(folderPair) : '');
     const expectedFolder = resolveReleaseFolderPath({
       baseDir,
       album: jobAlbum,
@@ -2648,7 +2664,10 @@ export async function enqueueTrack(track, album = null, options = {}) {
         })
       : null;
     if (token.cancelled) return false;
-    const jobFolder = existing?.folder || expectedFolder;
+    const jobFolder =
+      existingPlanForAlbum?.qualityLabel && existingPlanForAlbum?.albumDir
+        ? existingPlanForAlbum.albumDir
+        : (existing?.folder || expectedFolder);
 
     const needsQualityProbe =
       !qualityLabel &&
@@ -2725,7 +2744,7 @@ export async function enqueueTrack(track, album = null, options = {}) {
     const result = await enqueuePreparedJob(job, 'Track', token);
     if (result) {
       if (result.id && String(result.id) !== job.id) {
-        mergeJobPlan(job.id, result.id);
+        mergeJobPlan(job.id, result.id, result);
       }
     } else {
       forgetJobPlan(job.id);
