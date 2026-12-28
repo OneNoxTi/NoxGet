@@ -31,8 +31,8 @@ export function subscribeToQuality(listener) {
 function publish(record) {
   const albumId = String(record?.albumId ?? '').trim();
   if (albumId) {
-    if (record?.complete === true) verdictsStated.add(albumId);
-    else verdictsStated.delete(albumId);
+    if (record?.withdrawn === true) verdictsStated.delete(albumId);
+    else if (record?.complete === true) verdictsStated.add(albumId);
   }
   for (const listener of listeners) {
     try {
@@ -286,13 +286,16 @@ function reviveStoredDownloadedQuality(stored) {
 
   const bitDepth = toPositiveInt(stored.bitDepth);
   const sampleRate = toPositiveInt(stored.sampleRate);
-  const complete = stored.complete === true && Boolean(bitDepth && sampleRate);
-  if (!complete && tracks.length === 0) return null;
-
-  const checkedAt = Number(stored.checkedAt);
   const totalTracks = Number(stored.totalTracks) > 0
     ? Math.round(Number(stored.totalTracks))
     : tracks.length;
+  const complete =
+    stored.complete === true &&
+    Boolean(bitDepth && sampleRate) &&
+    (tracks.length === 0 || tracks.length >= totalTracks);
+  if (!complete && tracks.length === 0) return null;
+
+  const checkedAt = Number(stored.checkedAt);
 
   return {
     albumId,
@@ -444,9 +447,6 @@ export function recordDownloadedTrackQuality({
 
   const releaseComplete = wholeRelease === true || tracks.length >= releaseTotal;
   const complete = Boolean(winner) && releaseComplete;
-  if (!complete && verdictsStated.has(albumId)) {
-    return null;
-  }
 
   const record = {
     albumId,
@@ -464,8 +464,18 @@ export function recordDownloadedTrackQuality({
     tracks,
   };
 
+  const persistedComplete = Boolean(winner) && tracks.length >= releaseTotal;
+  const persistedRecord = persistedComplete === complete
+    ? record
+    : {
+        ...record,
+        complete: persistedComplete,
+        bitDepth: persistedComplete ? winner.bitDepth : null,
+        sampleRate: persistedComplete ? winner.sampleRate : null,
+      };
+
   publish(record);
-  persistDownloadedQualityToDisk(record);
+  persistDownloadedQualityToDisk(persistedRecord);
   return record;
 }
 

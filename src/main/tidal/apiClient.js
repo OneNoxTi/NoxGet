@@ -271,7 +271,7 @@ function createAbortedManifestError() {
 
 function discardResponseBody(res) {
   try {
-    res?.body?.cancel?.();
+    Promise.resolve(res?.body?.cancel?.()).catch(() => {});
   } catch {}
 }
 

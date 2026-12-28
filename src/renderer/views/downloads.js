@@ -172,6 +172,7 @@ function getReleaseCardAlbum(item) {
 // Release header data for a completed history entry.
 function getCompletedReleaseCardAlbum(release = {}) {
   const tracks = Array.isArray(release.downloadedTracks) ? release.downloadedTracks : [];
+  const failedTracks = Array.isArray(release.failedTracks) ? release.failedTracks : [];
   const qualityMixed = release.qualityMixed === true ||
     isMixedQualityTracks(tracks.filter((track) => track?.qualityMeasured === true));
   return buildReleaseCardAlbum({
@@ -193,7 +194,8 @@ function getCompletedReleaseCardAlbum(release = {}) {
     qualityMeasured: Boolean(release.qualityMeasured),
     qualityMixed,
     explicit: release.explicit,
-    tracks,
+    totalTracks: Number(release.totalTracks) || 0,
+    tracks: [...tracks, ...failedTracks],
   });
 }
 
@@ -275,9 +277,14 @@ export function initDownloadsView({ container, clearBtn, onOpenAlbum, onOpenArti
   if (clearBtnEl && !clearBtnBound) {
     clearBtnBound = true;
     clearBtnEl.addEventListener('click', () => {
-      const { completedReleases = [] } = getQueueState();
+      const { activeJob, queue = [], completedReleases = [] } = getQueueState();
       for (const rel of completedReleases) {
-        if (isHistoryReleaseClearable(rel)) {
+        if (!isHistoryReleaseClearable(rel)) continue;
+        const relAlbumId = String(rel.albumId || rel.id);
+        const isLive =
+          (activeJob && String(activeJob.albumId || activeJob.album?.id) === relAlbumId) ||
+          queue.some((j) => String(j.albumId || j.album?.id) === relAlbumId);
+        if (!isLive) {
           expandedReleaseIds.delete(getHistoryExpansionKey(rel));
         }
       }
@@ -360,8 +367,10 @@ export function renderDownloadsView() {
       return `queue_${j.id}_${getJobTrackIdsKey(j)}_${getPriorCompletedIdsKey(j, qCompleted)}_${expandedReleaseIds.has(getJobExpansionKey(j)) ? 'open' : 'closed'}_${getKnownQualityKey(getJobReleaseId(j))}`;
     }),
     ...visibleCompleted.map((r) => {
-      const trackArtistCount = (Array.isArray(r.downloadedTracks) ? r.downloadedTracks : [])
-        .reduce((sum, t) => sum + (Array.isArray(t?.artists) ? t.artists.length : 0), 0);
+      const trackArtistCount = [
+        ...(Array.isArray(r.downloadedTracks) ? r.downloadedTracks : []),
+        ...(Array.isArray(r.failedTracks) ? r.failedTracks : []),
+      ].reduce((sum, t) => sum + (Array.isArray(t?.artists) ? t.artists.length : 0), 0);
       return `rel_${r.albumId}_${r.downloadedTracks?.length || 0}_${r.failedTracks?.length || 0}_${r.artists?.length || 0}_${trackArtistCount}_${r.version || ''}_${expandedReleaseIds.has(getHistoryExpansionKey(r)) ? '1' : '0'}_${getHistoryQualityKey(r)}`;
     }),
   ].join('|');

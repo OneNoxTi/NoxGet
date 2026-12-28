@@ -290,6 +290,7 @@ class DownloadQueue {
     this._nextJobTimer = null;
     this._nextReleaseAllowedAt = 0;
     this._lastTrackThrottled = false;
+    this._nextInstanceId = 0;
     // Per-job bookkeeping that stays in the main process: which tracks are in
     // flight and how far each one got.
     this._jobRuntime = new Map();
@@ -336,6 +337,8 @@ class DownloadQueue {
 
         if (job.type === 'album') {
           existingJob.type = 'album';
+          existingJob.trackId = null;
+          existingJob.track = null;
           if (job.album) existingJob.album = job.album;
           if (job.title) existingJob.title = job.title;
           if (job.coverUrl && !existingJob.coverUrl) {
@@ -343,6 +346,13 @@ class DownloadQueue {
           }
         } else if (!existingJob.album && job.album) {
           existingJob.album = job.album;
+        }
+
+        if (existingJob.status === 'queued' && !existingJob.needsQualityProbe && job.needsQualityProbe) {
+          existingJob.needsQualityProbe = true;
+          if (!existingJob.albumDirTemplate && job.albumDirTemplate) {
+            existingJob.albumDirTemplate = job.albumDirTemplate;
+          }
         }
 
         if (existingJob === this.activeJob) {
@@ -360,6 +370,7 @@ class DownloadQueue {
         return {
           accepted: true,
           id: existingJob.id,
+          instanceId: existingJob.instanceId,
           queued: true,
           merged: true,
           resolvedQualityLabel: existingJob.resolvedQualityLabel || '',
@@ -390,7 +401,12 @@ class DownloadQueue {
       this._emit('queued', job, { position: this.queue.length });
     }
 
-    return { accepted: true, id: job.id, queued: Boolean(this.activeJob !== job) };
+    return {
+      accepted: true,
+      id: job.id,
+      instanceId: job.instanceId,
+      queued: Boolean(this.activeJob !== job),
+    };
   }
 
   cancel(id) {
@@ -454,8 +470,12 @@ class DownloadQueue {
       }
 
       const runtime = this._jobRuntime.get(this.activeJob);
-      // A track whose bytes are flowing right now is only removable by cancelling the job.
-      if (runtime && runtime.activeTrackIds.has(targetTrackId)) {
+      // A track whose bytes are flowing right now, or the last remaining track of
+      // the active job, is only removable by cancelling the job.
+      if (
+        this.activeJob.items.length <= 1 ||
+        (runtime && runtime.activeTrackIds.has(targetTrackId))
+      ) {
         return this.cancel(targetJobId);
       }
 
@@ -465,12 +485,20 @@ class DownloadQueue {
       });
       this.activeJob.totalTracks = this.activeJob.items.length;
 
+      if (this.activeJob.type === 'track' && String(this.activeJob.trackId) === targetTrackId) {
+        const first = this.activeJob.items[0];
+        this.activeJob.trackId = String(first.trackId);
+        this.activeJob.track = first.track || null;
+        this.activeJob.title = String(first.payload?.trackTitle || first.track?.title || this.activeJob.title);
+      }
+
       if (runtime) {
         runtime.percents.delete(targetTrackId);
         runtime.states.delete(targetTrackId);
         // A track removed from the job waits for no retry any more.
         runtime.failures?.delete(targetTrackId);
         runtime.retries?.delete(targetTrackId);
+        this.activeJob.progress.trackPercents = Object.fromEntries(runtime.percents);
         this._syncJobPercent(this.activeJob, runtime);
       }
 
@@ -533,6 +561,25 @@ class DownloadQueue {
     };
   }
 
+  clearForLogout() {
+    this._clearNextJobTimer();
+    this._nextReleaseAllowedAt = 0;
+    this._lastTrackThrottled = false;
+    this.rateLimiter.reset();
+
+    const drained = this.queue.splice(0);
+    for (const queuedJob of drained) {
+      queuedJob.cancel = true;
+      queuedJob.status = 'cancelled';
+      queuedJob.error = 'Cancelled';
+      this._emit('dequeued', queuedJob);
+    }
+
+    if (this.activeJob && !this.activeJob.cancel) {
+      this.cancel(this.activeJob.id);
+    }
+  }
+
   shutdown() {
     this.shuttingDown = true;
     this._clearNextJobTimer();
@@ -591,6 +638,7 @@ class DownloadQueue {
 
     return {
       id,
+      instanceId: ++this._nextInstanceId,
       type,
       albumId,
       trackId,
@@ -664,8 +712,8 @@ class DownloadQueue {
       return true;
     }
     return (
-      (job.albumId && job.albumId === idStr) ||
-      (job.trackId && job.trackId === idStr)
+      (job.albumId && (job.albumId === idStr || `album_${job.albumId}` === idStr)) ||
+      (job.type === 'track' && job.trackId && (job.trackId === idStr || `track_${job.trackId}` === idStr))
     );
   }
 
@@ -841,6 +889,11 @@ class DownloadQueue {
     }
 
     const total = job.items.length;
+    if (total === 0) {
+      job.status = 'cancelled';
+      job.error = job.error || 'Cancelled';
+      return;
+    }
     const completedCount = job.items.filter((item) =>
       job.progress.completedTrackIds.includes(String(item.trackId)),
     ).length;
@@ -957,6 +1010,7 @@ class DownloadQueue {
     runtime.activeTrackIds.add(trackId);
     runtime.percents.set(trackId, 0);
     runtime.states.set(trackId, 'preparing');
+    this.rateLimiter.touchActivity();
     job.progress.activeTrackIds = Array.from(runtime.activeTrackIds);
     job.progress.currentTrackId = trackId;
     job.progress.currentTrackIndex = Number.isInteger(item.trackIndex) ? item.trackIndex : index;
@@ -977,20 +1031,22 @@ class DownloadQueue {
         runtime.percents.set(trackId, 100);
         job.progress.completedTrackIds.push(trackId);
 
-        if (job.type === 'track' && job.items.length === 1) {
-          job.status = 'completed';
-          job.progress.percent = 100;
-          job.completedAt = Date.now();
-        }
-
         const quality = result?.quality && typeof result.quality === 'object'
           ? result.quality
           : null;
         // The item keeps the dimensions of the stream it carries.
         item.quality = quality;
         runtime.activeTrackIds.delete(trackId);
+        job.progress.trackPercents = Object.fromEntries(runtime.percents);
         this._syncCursor(job, runtime, { percent: 100, state: 'completed' });
         this._syncJobPercent(job, runtime);
+
+        if (job.type === 'track' && job.items.length === 1) {
+          job.status = 'completed';
+          job.progress.percent = 100;
+          job.completedAt = Date.now();
+        }
+
         this._emit('track_completed', job, { trackId, quality });
       }
     } catch (error) {
@@ -1023,6 +1079,7 @@ class DownloadQueue {
         this._syncJobPercent(job, runtime);
       }
     } finally {
+      this.rateLimiter.touchActivity();
       runtime.activeTrackIds.delete(trackId);
       runtime.states.delete(trackId);
       job.progress.activeTrackIds = Array.from(runtime.activeTrackIds);
@@ -1099,6 +1156,7 @@ class DownloadQueue {
 
     const percent = clampPercent(progress.percent);
     const trackId = String(item.trackId);
+    this.rateLimiter.touchActivity();
     runtime.percents.set(trackId, percent);
     runtime.states.set(trackId, 'downloading');
     job.progress.activeTrackIds = Array.from(runtime.activeTrackIds);

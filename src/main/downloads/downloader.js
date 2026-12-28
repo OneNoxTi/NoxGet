@@ -142,7 +142,7 @@ function parseRetryAfterMs(value) {
 // Releases the body of an answer that is not going to be read.
 function discardResponseBody(res) {
   try {
-    res?.body?.cancel?.();
+    Promise.resolve(res?.body?.cancel?.()).catch(() => {});
   } catch {}
 }
 
@@ -597,6 +597,13 @@ function normalizeToFlac(inputPath, outputPath, trackMeta = {}, options = {}) {
 
       command
         .output(tempFlacPath)
+        .on('start', () => {
+          if (signal?.aborted) {
+            try {
+              command.kill('SIGKILL');
+            } catch {}
+          }
+        })
         .on('end', () => {
           if (finished) return;
           finished = true;
@@ -1732,14 +1739,47 @@ async function downloadTrackToFile(
 
     writer = fs.createWriteStream(tempFilePath);
     writerFinished = new Promise((resolve, reject) => {
-      writer.once('finish', resolve);
-      writer.once('error', reject);
+      let settled = false;
+      const onFinish = () => {
+        if (settled) return;
+        settled = true;
+        cleanupWriter();
+        resolve();
+      };
+      const onError = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanupWriter();
+        reject(error);
+      };
+      const onClose = () => {
+        if (settled) return;
+        settled = true;
+        cleanupWriter();
+        if (abortController.signal.aborted || writer.destroyed) {
+          reject(new Error('Download cancelled'));
+        } else {
+          resolve();
+        }
+      };
+      const cleanupWriter = () => {
+        writer.removeListener('finish', onFinish);
+        writer.removeListener('error', onError);
+        writer.removeListener('close', onClose);
+      };
+      writer.once('finish', onFinish);
+      writer.once('error', onError);
+      writer.once('close', onClose);
     });
     writerFinished.catch(() => {});
-    const writeChunk = (chunk) =>
-      new Promise((resolve, reject) => {
+    const writeChunk = (chunk) => {
+      if (abortController.signal.aborted || writer.destroyed) {
+        return Promise.reject(new Error('Download cancelled'));
+      }
+      return new Promise((resolve, reject) => {
         writer.write(chunk, (error) => (error ? reject(error) : resolve()));
       });
+    };
 
     if (activeDownloads.get(trackKey) === downloadEntry) {
       downloadEntry.writer = writer;
@@ -1761,9 +1801,12 @@ async function downloadTrackToFile(
         }
         let downloaded = 0;
         let cleanup = null;
+        const attemptAbort = new AbortController();
+        const forwardAbort = () => attemptAbort.abort(abortController.signal.reason);
+        abortController.signal.addEventListener('abort', forwardAbort, { once: true });
         try {
           const result = await fetchWithHeaderTimeout(candidateUrl, {
-            signal: abortController.signal,
+            signal: attemptAbort.signal,
           });
           const response = result.response;
           cleanup = result.cleanup;
@@ -1784,7 +1827,7 @@ async function downloadTrackToFile(
                 onProgress(downloaded, totalLength, Math.round((downloaded / totalLength) * 92));
               }
             },
-            abortController,
+            attemptAbort,
           );
           downloadedOk = true;
           break;
@@ -1797,12 +1840,17 @@ async function downloadTrackToFile(
             throw err;
           }
         } finally {
+          abortController.signal.removeEventListener('abort', forwardAbort);
           cleanup?.();
         }
       }
       if (!downloadedOk) {
         throw lastBtsError || new Error('CDN error during download');
       }
+    }
+
+    if (abortController.signal.aborted || writer.destroyed) {
+      throw new Error('Download cancelled');
     }
 
     writer.end();

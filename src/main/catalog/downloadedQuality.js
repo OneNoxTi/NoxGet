@@ -55,12 +55,14 @@ function normalizeRecord(albumIdInput, value) {
 
   const bitDepth = toPositiveInt(value.bitDepth);
   const sampleRate = toPositiveInt(value.sampleRate);
-  const complete = value.complete === true && Boolean(bitDepth && sampleRate);
-
-  if (!complete && tracks.length === 0) return null;
-
   const measuredTracks = toPositiveInt(value.measuredTracks) || tracks.length;
   const totalTracks = Math.max(toPositiveInt(value.totalTracks) || tracks.length, tracks.length);
+  const complete =
+    value.complete === true &&
+    Boolean(bitDepth && sampleRate) &&
+    (tracks.length === 0 || tracks.length >= totalTracks);
+
+  if (!complete && tracks.length === 0) return null;
 
   return {
     albumId,

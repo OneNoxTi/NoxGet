@@ -16,7 +16,11 @@ const {
   validateOutputDirectory,
   validateOutputPath,
 } = require('../security');
-const { registerDownloadHandlers, shutdownDownloadQueue } = require('./downloads');
+const {
+  registerDownloadHandlers,
+  shutdownDownloadQueue,
+  resetDownloadQueueForLogout,
+} = require('./downloads');
 const { checkTidalConnection } = require('../tidal/http');
 
 const logger = createLogger('ipc');
@@ -135,7 +139,8 @@ const ipcContext = {
 function registerAuthAndCatalogHandlers() {
   auth.setStateCallback((state) => broadcastState(state));
   auth.setLogoutCallback(() => {
-    // The learned CDN concurrency and the TIDAL API cooldown belong to the old session.
+    // Active/queued jobs and learned pacing belong to the old session.
+    resetDownloadQueueForLogout();
     downloader.resetDashSegmentLimiter();
     downloader.clearManifestCache();
     resetApiRateGate();

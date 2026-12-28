@@ -692,11 +692,12 @@ export function resolveTrackTemplate(template, album = {}, track = null, trackIn
 }
 
 export function getTrackTemplatePreview(template) {
+  const sep = getPathSep();
   const rawTemplate = String(template ?? '').trim() || DEFAULT_TRACK_TEMPLATE;
   const resolvedSegments = interpolateTemplateSegments(rawTemplate, EXAMPLE_TAG_MAP);
 
   const relativeFile = resolvedSegments.length > 0
-    ? resolvedSegments.join('\\')
+    ? resolvedSegments.join(sep)
     : '01 - Prequel';
 
   return `${relativeFile}.flac`;

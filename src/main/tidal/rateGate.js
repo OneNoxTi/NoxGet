@@ -95,6 +95,7 @@ function noteApiRateLimit({ retryAfterMs = null } = {}) {
 
 // Records a clean answer: resets strike backoff and gradually decays adaptive spacing.
 function noteApiSuccess() {
+  if (Date.now() < cooldownUntil) return;
   throttleStrikes = 0;
   cleanStreak += 1;
   if (cleanStreak >= API_ADAPTIVE_DECAY_STREAK) {

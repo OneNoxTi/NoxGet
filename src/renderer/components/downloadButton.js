@@ -200,7 +200,7 @@ export function createDownloadButton({
       trackId: trackIdStr,
     });
 
-    if (isQueuing) {
+    if (isQueuing || (type === 'album' && albumIdStr && isAlbumDownloadPending(albumIdStr))) {
       pendingRunId += 1;
       isQueuing = false;
       cancelDownload(pendingJobId);

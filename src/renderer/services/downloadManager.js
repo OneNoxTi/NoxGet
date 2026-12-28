@@ -47,6 +47,9 @@ const queue = [];
 const pendingEnqueues = new Map();
 // Job id -> what the job was built.
 const jobPlans = new Map();
+// Cancelled job instanceId -> detached plan so an immediate re-enqueue cannot collide with it.
+const cancelledPlansByInstance = new Map();
+let provisionalPlanSeq = 0;
 const subscribers = new Set();
 const artistHydrationAttempted = new Set();
 let artistHydrationPromise = null;
@@ -429,12 +432,14 @@ function hydrateJob(job) {
 function beginPendingEnqueue(key) {
   const token = { cancelled: false };
   pendingEnqueues.set(key, token);
+  notifyChange({ type: 'pending_changed', key });
   return token;
 }
 
 function releasePendingEnqueue(key, token) {
   if (pendingEnqueues.get(key) === token) {
     pendingEnqueues.delete(key);
+    notifyChange({ type: 'pending_changed', key });
   }
 }
 
@@ -446,12 +451,21 @@ function abortPendingEnqueue(key) {
   }
   token.cancelled = true;
   pendingEnqueues.delete(key);
+  notifyChange({ type: 'pending_changed', key });
+  return true;
+}
+
+function sameJobInstance(a, b) {
+  if (!a || !b || String(a.id) !== String(b.id)) return false;
+  if (a.instanceId && b.instanceId) {
+    return String(a.instanceId) === String(b.instanceId);
+  }
   return true;
 }
 
 function removeQueuedJob(job) {
   if (!job) return;
-  const index = queue.findIndex((queued) => queued.id === job.id);
+  const index = queue.findIndex((queued) => sameJobInstance(queued, job));
   if (index !== -1) {
     queue.splice(index, 1);
   }
@@ -838,11 +852,15 @@ function countCompletedTracks(job) {
 // A cancelled release download keeps the files it landed.
 function settleInterruptedRelease(job) {
   const albumId = String(job?.albumId ?? job?.album?.id ?? '').trim();
-  if (job?.type === 'album' && albumId && countCompletedTracks(job) > 0) {
+  if (albumId && countCompletedTracks(job) > 0) {
     finalizeJobFolder(job, { interrupted: true }).catch(() => {});
     return;
   }
-  forgetJobPlan(job.id);
+  if (job?.instanceId && cancelledPlansByInstance.has(String(job.instanceId))) {
+    cancelledPlansByInstance.delete(String(job.instanceId));
+    return;
+  }
+  forgetJobPlan(job.id, job?.instanceId ?? null);
 }
 
 // Whether a measured quality record states both dimensions of a lossless stream.
@@ -1013,10 +1031,10 @@ function applyDownloadJobEvent(event = {}) {
   }
 
   if (type === 'job_updated') {
-    if (activeJob && activeJob.id === job.id) {
+    if (activeJob && sameJobInstance(activeJob, job)) {
       activeJob = job;
     } else {
-      const idx = queue.findIndex((queued) => queued.id === job.id);
+      const idx = queue.findIndex((queued) => sameJobInstance(queued, job));
       if (idx !== -1) {
         queue[idx] = job;
       }
@@ -1157,10 +1175,40 @@ function applyDownloadJobEvent(event = {}) {
     return;
   }
 
-  if (type === 'cancelled') {
+  if (type === 'track_retry') {
     removeQueuedJob(job);
-    if (activeJob && activeJob.id === job.id) {
+    activeJob = job;
+    notifyChange({
+      type: 'track_retry',
+      job,
+      trackId: event.trackId,
+      attempt: event.attempt,
+      maxRetries: event.maxRetries,
+    });
+    return;
+  }
+
+  if (type === 'track_pause' || type === 'release_pause') {
+    if (activeJob && sameJobInstance(activeJob, job)) {
+      activeJob = job;
+      notifyChange({ type, job, pauseMs: event.pauseMs || 0 });
+    }
+    return;
+  }
+
+  if (type === 'cancelled') {
+    activeSyncTerminated?.add(String(job.id));
+    removeQueuedJob(job);
+    if (activeJob && sameJobInstance(activeJob, job)) {
       activeJob = null;
+    }
+    if (job.instanceId) {
+      const key = String(job.id);
+      const plan = jobPlans.get(key);
+      if (plan && (!plan.instanceId || String(plan.instanceId) === String(job.instanceId))) {
+        cancelledPlansByInstance.set(String(job.instanceId), plan);
+        jobPlans.delete(key);
+      }
     }
     withdrawInterruptedReleaseQuality(job);
     showToast(`Cancelled download: ${job.title}`);
@@ -1169,8 +1217,9 @@ function applyDownloadJobEvent(event = {}) {
   }
 
   if (type === 'finished') {
+    activeSyncTerminated?.add(String(job.id));
     removeQueuedJob(job);
-    if (activeJob && activeJob.id === job.id) {
+    if (activeJob && sameJobInstance(activeJob, job)) {
       activeJob = null;
     }
     // A renderer that missed the per-track failure events (reload, late attach)
@@ -1189,7 +1238,7 @@ function applyDownloadJobEvent(event = {}) {
       if (job.status === 'cancelled') {
         settleInterruptedRelease(job);
       } else {
-        forgetJobPlan(job.id);
+        forgetJobPlan(job.id, job.instanceId ?? null);
       }
     }
     notifyChange({ type: 'finished', job });
@@ -1197,7 +1246,7 @@ function applyDownloadJobEvent(event = {}) {
   }
 
   if (type === 'job_paths_updated') {
-    if (activeJob && activeJob.id === job.id) {
+    if (activeJob && sameJobInstance(activeJob, job)) {
       activeJob = job;
     }
     const plan = jobPlans.get(String(job.id));
@@ -1217,8 +1266,9 @@ function applyDownloadJobEvent(event = {}) {
   }
 
   if (type === 'dequeued') {
+    activeSyncTerminated?.add(String(job.id));
     removeQueuedJob(job);
-    forgetJobPlan(job.id);
+    forgetJobPlan(job.id, job.instanceId ?? null);
     const displayTitle =
       (Array.isArray(job.items) && job.items.length > 1 ? job.album?.title : null) || job.title;
     showToast(`Removed from queue: ${displayTitle}`);
@@ -1226,29 +1276,56 @@ function applyDownloadJobEvent(event = {}) {
   }
 }
 
+let activeSyncTerminated = null;
+
 async function syncQueueFromMain() {
   if (typeof window === 'undefined' || !window.tidal?.getDownloadQueue) {
     return;
   }
 
   const startEpoch = jobEventEpoch;
+  const terminated = new Set();
+  activeSyncTerminated = terminated;
   try {
     const state = await window.tidal.getDownloadQueue();
-    if (jobEventEpoch !== startEpoch || activeJob || queue.length > 0) {
+    if (jobEventEpoch === startEpoch && !activeJob && queue.length === 0) {
+      activeJob = hydrateJob(state?.activeJob);
+      queue.length = 0;
+      for (const rawJob of Array.isArray(state?.queue) ? state.queue : []) {
+        const job = hydrateJob(rawJob);
+        if (job) {
+          queue.push(job);
+        }
+      }
+      notifyChange({ type: 'queue_synced' });
       return;
     }
 
-    activeJob = hydrateJob(state?.activeJob);
-    queue.length = 0;
+    let changed = false;
+    const remoteActive = hydrateJob(state?.activeJob);
+    if (!activeJob && remoteActive && !terminated.has(String(remoteActive.id))) {
+      activeJob = remoteActive;
+      changed = true;
+    }
     for (const rawJob of Array.isArray(state?.queue) ? state.queue : []) {
       const job = hydrateJob(rawJob);
-      if (job) {
-        queue.push(job);
-      }
+      if (!job) continue;
+      const idStr = String(job.id);
+      if (terminated.has(idStr)) continue;
+      if (activeJob && String(activeJob.id) === idStr) continue;
+      if (queue.some((existing) => String(existing.id) === idStr)) continue;
+      queue.push(job);
+      changed = true;
     }
-    notifyChange({ type: 'queue_synced' });
+    if (changed) {
+      notifyChange({ type: 'queue_synced' });
+    }
   } catch {
     // Queue hydration is best-effort; the next event retries the sync.
+  } finally {
+    if (activeSyncTerminated === terminated) {
+      activeSyncTerminated = null;
+    }
   }
 }
 
@@ -1723,6 +1800,7 @@ function registerJobPlan(
     qualityLabel: String(item.qualityLabel || ''),
   });
   jobPlans.set(String(job.id), {
+    instanceId: job.instanceId ? String(job.instanceId) : null,
     albumId: job.albumId ? String(job.albumId) : null,
     baseDir: String(baseDir || ''),
     folderTemplate: getFolderTemplate(),
@@ -1787,9 +1865,21 @@ function mergeJobPlan(sourceId, targetId, mergeResult = null) {
   }
 }
 
-function forgetJobPlan(jobId) {
+function allocatePlanKey(jobId) {
   const key = String(jobId ?? '');
-  if (key) jobPlans.delete(key);
+  return jobPlans.has(key) ? `${key}::pending_${++provisionalPlanSeq}` : key;
+}
+
+function forgetJobPlan(jobId, instanceId = null) {
+  const key = String(jobId ?? '');
+  if (!key) return;
+  if (instanceId !== null && instanceId !== undefined) {
+    const plan = jobPlans.get(key);
+    if (plan && plan.instanceId && String(plan.instanceId) !== String(instanceId)) {
+      return;
+    }
+  }
+  jobPlans.delete(key);
 }
 
 
@@ -1923,7 +2013,17 @@ function applyFinalizeToHistory(albumIdInput, results) {
 // Gives the folder of a job that ran to its end its final name.
 async function finalizeJobFolder(job, { interrupted = false } = {}) {
   const key = String(job?.id ?? '');
-  const plan = jobPlans.get(key);
+  const instanceKey = job?.instanceId ? String(job.instanceId) : '';
+  let fromCancelledStore = false;
+  let plan = instanceKey ? cancelledPlansByInstance.get(instanceKey) : null;
+  if (plan) {
+    fromCancelledStore = true;
+  } else {
+    plan = jobPlans.get(key);
+    if (plan && plan.instanceId && instanceKey && String(plan.instanceId) !== instanceKey) {
+      return null;
+    }
+  }
   if (!plan) return null;
   if (interrupted) plan.interrupted = true;
   if (plan.finalizing) return plan.finalizing;
@@ -1993,7 +2093,12 @@ async function finalizeJobFolder(job, { interrupted = false } = {}) {
       );
       return false;
     } finally {
-      jobPlans.delete(key);
+      if (fromCancelledStore) {
+        cancelledPlansByInstance.delete(instanceKey);
+      } else {
+        const current = jobPlans.get(key);
+        if (current === plan) jobPlans.delete(key);
+      }
     }
   })();
 
@@ -2302,9 +2407,15 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
     const forcePrompt = Boolean(options.forcePrompt);
     const defaultDir = getDownloadDirectory();
 
+    const existingPlanForAlbum = !forcePrompt && albumIdStr
+      ? [...jobPlans.values()].find((plan) => plan?.albumId === albumIdStr && plan?.baseDir)
+      : null;
+
     let albumDir = folderPath;
     if (!albumDir) {
-      if (defaultDir && !forcePrompt) {
+      if (existingPlanForAlbum) {
+        albumDir = existingPlanForAlbum.baseDir;
+      } else if (defaultDir && !forcePrompt) {
         albumDir = defaultDir;
       } else if (window.tidal?.chooseFolder) {
         let selectedFolder = null;
@@ -2330,7 +2441,9 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
     const effectiveAlbum = fullAlbum;
     const artistIdStr = effectiveAlbum.artistId || effectiveAlbum.artist?.id || null;
 
-    const folderOptions = { skipArtistFolder: forcePrompt };
+    const folderOptions = existingPlanForAlbum
+      ? { ...(existingPlanForAlbum.folderOptions || {}) }
+      : { skipArtistFolder: forcePrompt };
     const albumTracks = effectiveAlbum.tracks;
     const firstTrack = albumTracks.find((track) => track && typeof track === 'object') || null;
 
@@ -2341,7 +2454,9 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
       tracks: albumTracks,
     });
     if (token.cancelled) return false;
-    const qualityLabel = hasMeasuredPair(folderPair) ? resolveFolderQualityValue(folderPair) : '';
+    const qualityLabel =
+      existingPlanForAlbum?.qualityLabel ||
+      (hasMeasuredPair(folderPair) ? resolveFolderQualityValue(folderPair) : '');
     const expectedFolder = resolveReleaseFolderPath({
       baseDir: albumDir,
       album: effectiveAlbum,
@@ -2370,7 +2485,7 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
       existing.folder &&
       existing.folder.toLowerCase() !== expectedFolder.toLowerCase() &&
       existing.audioFiles < albumTracks.length &&
-      existing.finishedTrackIds.length === 0
+      existing.finishedTrackIds.size === 0
     ) {
       expectedTrackFiles = buildExpectedTrackFiles({
         album: effectiveAlbum,
@@ -2396,8 +2511,16 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
       expectedTrackFiles.map((entry) => [String(entry.trackId), String(entry.path || '')]),
     );
 
-    // A folder holding audio files for the whole release is a finished download: nothing is fetched again.
-    if (existing.folder && existing.audioFiles >= albumTracks.length) {
+    const allTracksMatchedByName = existing.finishedTrackIds.size >= albumTracks.length;
+    const folderIsReleaseScoped = /%(?:album|albumid|upc)%/i.test(getFolderTemplate());
+    // Avoid flagging unrelated releases as already downloaded when the folder template is flat (e.g. `%albumartist%`).
+    if (
+      allTracksMatchedByName ||
+      (folderIsReleaseScoped &&
+        existing.folder &&
+        existing.audioFiles >= albumTracks.length &&
+        (existing.finishedTrackIds.size > 0 || existing.audioFiles === albumTracks.length))
+    ) {
       showToast('Release is already downloaded');
       return false;
     }
@@ -2409,7 +2532,10 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
     );
     const resumedTrackIds = new Set(finishedTracks.map((track) => String(track?.id ?? '')));
     const tracksToDownload = albumTracks.filter((track) => !resumedTrackIds.has(String(track?.id ?? '')));
-    const jobFolder = existing.folder || expectedFolder;
+    const jobFolder =
+      existingPlanForAlbum?.qualityLabel && existingPlanForAlbum?.albumDir
+        ? existingPlanForAlbum.albumDir
+        : (existing.folder || expectedFolder);
 
     if (resumedTrackIds.size > 0 && tracksToDownload.length === 0) {
       // Every track of the release sits under its template name already: the
@@ -2482,7 +2608,8 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
       cancel: false,
     };
 
-    registerJobPlan(job, {
+    const planKey = allocatePlanKey(job.id);
+    registerJobPlan({ ...job, id: planKey }, {
       baseDir: albumDir,
       folderOptions,
       items,
@@ -2502,11 +2629,16 @@ export async function enqueueAlbum(album, folderPath = null, options = {}) {
         });
         notifyChange({ type: 'tracks_recorded', albumId: albumIdStr });
       }
-      if (result.id && String(result.id) !== job.id) {
-        mergeJobPlan(job.id, result.id, result);
+      const targetId = String(result.id || job.id);
+      if (targetId !== planKey) {
+        mergeJobPlan(planKey, targetId, result);
+      }
+      const plan = jobPlans.get(targetId);
+      if (plan && !plan.instanceId && result.instanceId) {
+        plan.instanceId = String(result.instanceId);
       }
     } else {
-      forgetJobPlan(job.id);
+      forgetJobPlan(planKey);
     }
     return Boolean(result);
   } finally {
@@ -2734,7 +2866,8 @@ export async function enqueueTrack(track, album = null, options = {}) {
       cancel: false,
     };
 
-    registerJobPlan(job, {
+    const planKey = allocatePlanKey(job.id);
+    registerJobPlan({ ...job, id: planKey }, {
       baseDir,
       folderOptions,
       items,
@@ -2743,11 +2876,16 @@ export async function enqueueTrack(track, album = null, options = {}) {
     });
     const result = await enqueuePreparedJob(job, 'Track', token);
     if (result) {
-      if (result.id && String(result.id) !== job.id) {
-        mergeJobPlan(job.id, result.id, result);
+      const targetId = String(result.id || job.id);
+      if (targetId !== planKey) {
+        mergeJobPlan(planKey, targetId, result);
+      }
+      const plan = jobPlans.get(targetId);
+      if (plan && !plan.instanceId && result.instanceId) {
+        plan.instanceId = String(result.instanceId);
       }
     } else {
-      forgetJobPlan(job.id);
+      forgetJobPlan(planKey);
     }
     return Boolean(result);
   } finally {

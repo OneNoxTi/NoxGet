@@ -42,8 +42,14 @@ function countAudioFiles(folder, depth, budget) {
       continue;
     }
     if (!entry.isFile()) continue;
-    if (entry.name.toLowerCase().endsWith(AUDIO_EXTENSION)) {
-      audioFiles += 1;
+    const lowerName = entry.name.toLowerCase();
+    if (lowerName.endsWith(AUDIO_EXTENSION) && !lowerName.endsWith('.tmp.flac')) {
+      try {
+        const stat = fs.lstatSync(path.join(folder, entry.name));
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0) {
+          audioFiles += 1;
+        }
+      } catch {}
     }
   }
   return audioFiles;

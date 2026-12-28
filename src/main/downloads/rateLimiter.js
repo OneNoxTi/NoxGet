@@ -51,6 +51,10 @@ class DownloadRateLimiter {
     this.lastActivityAt = 0;
   }
 
+  touchActivity() {
+    this.lastActivityAt = Date.now();
+  }
+
   _maybeResetAfterIdle() {
     const now = Date.now();
     if (this.lastActivityAt > 0 && now - this.lastActivityAt >= PACING_IDLE_RESET_MS) {

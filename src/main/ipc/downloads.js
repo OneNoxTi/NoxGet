@@ -21,6 +21,10 @@ function shutdownDownloadQueue() {
   downloadQueue?.shutdown();
 }
 
+function resetDownloadQueueForLogout() {
+  downloadQueue?.clearForLogout();
+}
+
 function registerDownloadHandlers({
   handle,
   getMainWindow,
@@ -226,4 +230,4 @@ function registerDownloadHandlers({
   handle('tidal:get-download-queue', async () => downloadQueue.getState());
 }
 
-module.exports = { registerDownloadHandlers, shutdownDownloadQueue };
+module.exports = { registerDownloadHandlers, shutdownDownloadQueue, resetDownloadQueueForLogout };

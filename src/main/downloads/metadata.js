@@ -529,6 +529,41 @@ function resizeCoverBufferToMaxDimension(buf, maxDimension) {
   }
 }
 
+function discardResponseBody(res) {
+  try {
+    Promise.resolve(res?.body?.cancel?.()).catch(() => {});
+  } catch {}
+}
+
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function renameSyncWithRetry(fromPath, toPath, attempts = 4) {
+  let lastError;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.renameSync(fromPath, toPath);
+      return;
+    } catch (error) {
+      if (error && error.code === 'EXDEV') {
+        fs.copyFileSync(fromPath, toPath);
+        try {
+          fs.unlinkSync(fromPath);
+        } catch {}
+        return;
+      }
+      lastError = error;
+      if (!TRANSIENT_FS_CODES.has(error?.code) || i === attempts - 1) {
+        throw error;
+      }
+      const waitUntil = Date.now() + 40 * (i + 1);
+      while (Date.now() < waitUntil) {
+        // Brief pause for transient Windows file locks.
+      }
+    }
+  }
+  throw lastError;
+}
+
 async function fetchCoverImageBuffer(primaryUrl, fallbackUrl = null, options = {}) {
   const maxDimension = normalizeCoverMaxDimension(
     typeof options === 'number' ? options : options?.maxDimension,
@@ -573,9 +608,7 @@ async function fetchCoverImageBuffer(primaryUrl, fallbackUrl = null, options = {
         });
         if (res.status >= 300 && res.status < 400) {
           const location = res.headers?.get?.('location');
-          try {
-            res.body?.cancel?.();
-          } catch {}
+          discardResponseBody(res);
           if (!location || hop === 5) {
             lastError = `HTTP ${res.status}`;
             res = null;
@@ -589,18 +622,14 @@ async function fetchCoverImageBuffer(primaryUrl, fallbackUrl = null, options = {
 
       if (!res) continue;
       if (!res.ok) {
-        try {
-          res.body?.cancel?.();
-        } catch {}
+        discardResponseBody(res);
         lastError = `HTTP ${res.status}`;
         continue;
       }
 
       const contentLength = Number(res.headers.get('content-length') || 0);
       if (contentLength > MAX_COVER_BYTES) {
-        try {
-          res.body?.cancel?.();
-        } catch {}
+        discardResponseBody(res);
         lastError = `image is too large (${contentLength} bytes)`;
         continue;
       }
@@ -800,7 +829,7 @@ function embedFlacCoverArt(flacPath, imageBuffer) {
     const tempPath = `${flacPath}.cover-${process.pid}-${Date.now()}.tmp`;
     try {
       fs.writeFileSync(tempPath, Buffer.concat(outParts));
-      fs.renameSync(tempPath, flacPath);
+      renameSyncWithRetry(tempPath, flacPath);
       return true;
     } catch (writeErr) {
       try {

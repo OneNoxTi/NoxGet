@@ -62,7 +62,10 @@ function isPathInside(root, target) {
   const targetKey = normalizePathKey(target);
   const relative = path.relative(rootKey, targetKey);
 
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !relative.startsWith('../') && !path.isAbsolute(relative))
+  );
 }
 
 function buildBlockedRoots({
@@ -240,7 +243,10 @@ function isInternalAppUrl(rawUrl) {
   const target = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   const relative = path.relative(root, target);
 
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !relative.startsWith('../') && !path.isAbsolute(relative))
+  );
 }
 
 function isExternalHttpUrl(rawUrl) {

@@ -219,7 +219,11 @@ export function getAlbumQualityBadge(album = {}) {
   const tracks = Array.isArray(album.tracks) ? album.tracks : [];
 
   const measuredTrackCount = tracks.filter((t) => t?.qualityMeasured === true).length;
-  const isPartialMeasurement = measuredTrackCount > 0 && measuredTrackCount < tracks.length;
+  const expectedTrackCount = Math.max(
+    tracks.length,
+    Number(album.totalTracks) || Number(album.numberOfTracks) || 0,
+  );
+  const isPartialMeasurement = measuredTrackCount > 0 && measuredTrackCount < expectedTrackCount;
 
   const hasDimensions = isPartialMeasurement
     ? hasMeasuredDimensions(album)

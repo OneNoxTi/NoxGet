@@ -47,7 +47,7 @@ function namesEqual(a, b) {
 
 function isInside(parent, child) {
   const relative = path.relative(path.resolve(parent), path.resolve(child));
-  return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
+  return Boolean(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !relative.startsWith('../') && !path.isAbsolute(relative);
 }
 
 function ensureDirectory(directory) {
@@ -176,14 +176,13 @@ function moveFolder(fromFolder, toFolder) {
     if (!fs.statSync(toFolder).isDirectory()) {
       throw new Error('Final download folder is not a directory');
     }
-    const skipName = isInside(toFolder, fromFolder) ? path.basename(fromFolder) : null;
-    mergeDirectory(fromFolder, toFolder, { skipName });
-    if (skipName) {
-      try {
-        const remaining = fs.readdirSync(fromFolder);
-        if (remaining.length === 0) retrySync(() => fs.rmdirSync(fromFolder));
-      } catch {}
+    if (isInside(toFolder, fromFolder)) {
+      const tempFrom = `${fromFolder}.move-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      retrySync(() => fs.renameSync(fromFolder, tempFrom));
+      mergeDirectory(tempFrom, toFolder);
+      return true;
     }
+    mergeDirectory(fromFolder, toFolder);
     return true;
   }
 
