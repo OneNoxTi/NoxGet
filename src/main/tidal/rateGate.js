@@ -8,10 +8,11 @@ const logger = createLogger('api');
 
 const API_COOLDOWN_BASE_MS = 4000;
 const API_COOLDOWN_MAX_MS = 20000;
-const API_MIN_SPACING_MS = 1000;
-const API_ADAPTIVE_SPACING_STEP_MS = 1500;
-const API_ADAPTIVE_SPACING_MAX_MS = 6000;
-const API_ADAPTIVE_DECAY_STREAK = 6;
+const API_MIN_SPACING_MS = 900;
+const API_ADAPTIVE_SPACING_STEP_MS = 1000;
+const API_ADAPTIVE_SPACING_MAX_MS = 4000;
+const API_ADAPTIVE_DECAY_STREAK = 3;
+const API_IDLE_RESET_MS = 45000;
 
 let cooldownUntil = 0;
 let throttleStrikes = 0;
@@ -52,6 +53,11 @@ async function waitForApiSlot(signal = null) {
     if (signal?.aborted) return false;
 
     const now = Date.now();
+    if (lastRequestAt > 0 && now - lastRequestAt >= API_IDLE_RESET_MS && now >= cooldownUntil) {
+      throttleStrikes = 0;
+      currentSpacingMs = API_MIN_SPACING_MS;
+      cleanStreak = 0;
+    }
     const earliestAllowed = Math.max(
       cooldownUntil,
       lastRequestAt > 0 ? lastRequestAt + currentSpacingMs : 0,
@@ -66,8 +72,12 @@ async function waitForApiSlot(signal = null) {
   }
 }
 
-// Records a 429 answer: starts or extends the shared cooldown and widens adaptive request spacing.
+// Records a 429 answer: deduplicates concurrent 429s during an active cooldown and widens adaptive spacing.
 function noteApiRateLimit({ retryAfterMs = null } = {}) {
+  const now = Date.now();
+  if (now < cooldownUntil) {
+    return cooldownUntil - now;
+  }
   throttleStrikes += 1;
   cleanStreak = 0;
   currentSpacingMs = Math.min(
@@ -75,7 +85,7 @@ function noteApiRateLimit({ retryAfterMs = null } = {}) {
     currentSpacingMs + API_ADAPTIVE_SPACING_STEP_MS,
   );
   const cooldownMs = computeApiCooldownMs(retryAfterMs, throttleStrikes);
-  cooldownUntil = Math.max(cooldownUntil, Date.now() + cooldownMs);
+  cooldownUntil = Math.max(cooldownUntil, now + cooldownMs);
   logger.warn(
     `TIDAL API rate-limited (HTTP 429): cooling down ${Math.round(cooldownMs / 1000)}s ` +
       `(strike ${throttleStrikes}, spacing ${Math.round(currentSpacingMs / 100) / 10}s) before the next TIDAL request.`,

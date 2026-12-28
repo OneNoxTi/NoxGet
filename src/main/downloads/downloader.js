@@ -55,14 +55,15 @@ const NETWORK_IDLE_TIMEOUT_MS = 45 * 1000;
 const DASH_MANIFEST_TIMEOUT_MS = 6000;
 
 // Parallel DASH segment pool: adaptive concurrency with shared cooldown on 429/503.
-const DASH_SEGMENT_CONCURRENCY_MIN = 1;
+const DASH_SEGMENT_CONCURRENCY_MIN = 2;
 const DASH_SEGMENT_CONCURRENCY_START = 4;
-const DASH_SEGMENT_CONCURRENCY_MAX = 8;
+const DASH_SEGMENT_CONCURRENCY_MAX = 6;
 const DASH_SEGMENT_GROWTH_INTERVAL = 8;
 // After a throttle the pool re-learns its ceiling slowly: every strike doubles this interval.
 const DASH_SEGMENT_GROWTH_STRIKE_STEPS = 2;
 // Segments that must succeed before one growth strike is forgiven.
-const DASH_SEGMENT_FORGIVE_INTERVAL = 32;
+const DASH_SEGMENT_FORGIVE_INTERVAL = 16;
+const DASH_SEGMENT_IDLE_RESET_MS = 45000;
 const DASH_SEGMENT_RATE_LIMIT_BASE_DELAY_MS = 2000;
 const DASH_SEGMENT_RATE_LIMIT_MAX_DELAY_MS = 30 * 1000;
 const DASH_SEGMENT_MAX_RETRIES = 5;
@@ -178,6 +179,7 @@ const dashSegmentPool = {
   throttleStrikes: 0,
   successStreak: 0,
   growthStrikes: 0,
+  lastActivityAt: 0,
 };
 
 // Throttled CDN answers seen since the process started; the queue reads deltas
@@ -188,8 +190,18 @@ function getSegmentThrottleCount() {
   return segmentThrottleEvents;
 }
 
-function releaseSegmentSlotWaiters() {
-  for (const wake of dashSegmentPool.slotWaiters.splice(0)) {
+function releaseSegmentSlotWaiters(wakeAll = false) {
+  if (wakeAll) {
+    for (const wake of dashSegmentPool.slotWaiters.splice(0)) {
+      try {
+        wake();
+      } catch {}
+    }
+    return;
+  }
+  const available = Math.max(1, dashSegmentPool.limit - dashSegmentPool.active);
+  const toWake = dashSegmentPool.slotWaiters.splice(0, available);
+  for (const wake of toWake) {
     try {
       wake();
     } catch {}
@@ -203,6 +215,7 @@ function resetDashSegmentLimiter() {
   dashSegmentPool.throttleStrikes = 0;
   dashSegmentPool.successStreak = 0;
   dashSegmentPool.growthStrikes = 0;
+  dashSegmentPool.lastActivityAt = 0;
 }
 
 // Lossy streams (AAC / Hi-AAC) are never written to disk, not even as a fallback.
@@ -1264,6 +1277,18 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
   const totalSegments = Array.isArray(segmentUrls) ? segmentUrls.length : 0;
   if (totalSegments === 0) return;
 
+  const startNow = Date.now();
+  if (
+    dashSegmentPool.lastActivityAt > 0 &&
+    startNow - dashSegmentPool.lastActivityAt >= DASH_SEGMENT_IDLE_RESET_MS &&
+    startNow >= dashSegmentPool.cooldownUntil
+  ) {
+    dashSegmentPool.limit = Math.max(dashSegmentPool.limit, DASH_SEGMENT_CONCURRENCY_START);
+    dashSegmentPool.throttleStrikes = 0;
+    dashSegmentPool.growthStrikes = 0;
+    dashSegmentPool.successStreak = 0;
+  }
+
   const estTotal = totalSegments * 512 * 1024;
   const maxConcurrency = Math.max(1, Math.min(DASH_SEGMENT_CONCURRENCY_MAX, totalSegments));
   const windowSize = maxConcurrency;
@@ -1306,7 +1331,7 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
   };
 
   // Pool slots are process-wide: every other track downloads under the same budget.
-  const releaseSlotWaiters = () => releaseSegmentSlotWaiters();
+  const releaseSlotWaiters = (wakeAll = false) => releaseSegmentSlotWaiters(wakeAll);
 
   // Writes every segment that is ready and comes next in line. Chained so two
   // workers finishing together never write out of order.
@@ -1328,7 +1353,7 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
         writeError = writeError || error;
         segmentAbort.abort();
         releaseWindowWaiters();
-        releaseSlotWaiters();
+        releaseSlotWaiters(true);
       });
     return writeChain;
   };
@@ -1363,6 +1388,7 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
         continue;
       }
       dashSegmentPool.active += 1;
+      dashSegmentPool.lastActivityAt = Date.now();
       return;
     }
   };
@@ -1400,7 +1426,7 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
       DASH_SEGMENT_CONCURRENCY_MIN,
       Math.floor(dashSegmentPool.limit / 2),
     );
-    releaseSlotWaiters();
+    releaseSlotWaiters(true);
     logger.warn(
       `CDN rate-limited the DASH download: cooling down ${Math.round(waitMs / 1000)}s at ` +
         `${dashSegmentPool.limit} parallel segment requests.`,
@@ -1409,7 +1435,9 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
 
   // A clean segment after the cooldown has expired proves the CDN has forgiven us.
   const recordSegmentSuccess = () => {
-    if (Date.now() < dashSegmentPool.cooldownUntil) return;
+    const now = Date.now();
+    dashSegmentPool.lastActivityAt = now;
+    if (now < dashSegmentPool.cooldownUntil) return;
     dashSegmentPool.throttleStrikes = 0;
     dashSegmentPool.successStreak += 1;
     // A pool that was pushed back re-learns its ceiling more slowly than it loses it.
@@ -1590,7 +1618,7 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
       segmentError = segmentError || error;
       segmentAbort.abort();
       releaseWindowWaiters();
-      releaseSlotWaiters();
+      releaseSlotWaiters(true);
       throw error;
     }
   };
@@ -1600,7 +1628,7 @@ async function downloadDashSegments(segmentUrls, writeChunk, onProgress, abortCo
   const onAbort = () => {
     segmentAbort.abort();
     releaseWindowWaiters();
-    releaseSlotWaiters();
+    releaseSlotWaiters(true);
   };
   abortController.signal.addEventListener('abort', onAbort, { once: true });
 

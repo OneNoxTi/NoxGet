@@ -3,13 +3,14 @@
 // Adaptive download pacing: short pauses while TIDAL answers cleanly, widening
 // pauses (and a 429 backoff floor) once the services push back.
 
-const DEFAULT_TRACK_DELAY_MS = 250;
-const DEFAULT_RELEASE_GAP_MS = 1000;
+const DEFAULT_TRACK_DELAY_MS = 1000;
+const DEFAULT_RELEASE_GAP_MS = 2500;
 const DEFAULT_RATE_LIMIT_BACKOFF_MS = 4000;
 const PAUSE_SLICE_MS = 250;
 // A throttle doubles the base pause; a clean streak of tracks takes one step back.
-const PACING_STRIKE_STEPS = 3;
-const PACING_DECAY_STREAK = 4;
+const PACING_STRIKE_STEPS = 2;
+const PACING_DECAY_STREAK = 3;
+const PACING_IDLE_RESET_MS = 45000;
 
 function defaultDelay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -47,15 +48,26 @@ class DownloadRateLimiter {
     // Throttle strikes widen every pause that follows; clean tracks walk them back.
     this.strikes = 0;
     this.cleanStreak = 0;
+    this.lastActivityAt = 0;
   }
 
-  // Pause multiplier learned from throttles: 1x, 2x, 4x, 8x.
+  _maybeResetAfterIdle() {
+    const now = Date.now();
+    if (this.lastActivityAt > 0 && now - this.lastActivityAt >= PACING_IDLE_RESET_MS) {
+      this.strikes = 0;
+      this.cleanStreak = 0;
+    }
+    this.lastActivityAt = now;
+  }
+
+  // Pause multiplier learned from throttles: 1x, 2x, 4x.
   pacingScale() {
     return Math.pow(2, Math.min(this.strikes, PACING_STRIKE_STEPS));
   }
 
   // Any 429 in the flow (a failed track or a segment that recovered) widens the pacing.
   noteThrottle() {
+    this._maybeResetAfterIdle();
     this.strikes = Math.min(PACING_STRIKE_STEPS, this.strikes + 1);
     this.cleanStreak = 0;
     return this.pacingScale();
@@ -63,6 +75,7 @@ class DownloadRateLimiter {
 
   // A track that ran without a single throttle walks the pacing back towards its base.
   noteClean() {
+    this._maybeResetAfterIdle();
     if (this.strikes <= 0) return;
     this.cleanStreak += 1;
     if (this.cleanStreak >= PACING_DECAY_STREAK) {
@@ -74,15 +87,18 @@ class DownloadRateLimiter {
   reset() {
     this.strikes = 0;
     this.cleanStreak = 0;
+    this.lastActivityAt = 0;
   }
 
   trackPauseMs(job, { throttled = false } = {}) {
+    this._maybeResetAfterIdle();
     const trackDelayMs = Math.round(this.getTrackDelayMs(job) * this.pacingScale());
     if (!throttled) return trackDelayMs;
     return Math.max(trackDelayMs, this.getBackoffMs(job));
   }
 
   releasePauseMs(job, { throttled = false } = {}) {
+    this._maybeResetAfterIdle();
     const releaseGapMs = Math.round(this.getReleaseGapMs(job) * this.pacingScale());
     if (!throttled) return releaseGapMs;
     return Math.max(releaseGapMs, this.getBackoffMs(job));

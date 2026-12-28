@@ -15,7 +15,7 @@ const QUALITY_SLOT_MARKER = '__NOXGET_QUALITY__';
 // Tracks kept in flight at once: one track's local tail (remux, cover, rename)
 // overlaps the network of the next, while the shared CDN pool still bounds
 // how many segment requests leave the app together.
-const DEFAULT_TRACK_CONCURRENCY = 2;
+const DEFAULT_TRACK_CONCURRENCY = 1;
 const MAX_TRACK_CONCURRENCY = 3;
 // A track that failed is downloaded again once its release has been walked to
 // the end: one initial attempt plus up to this many retries.
