@@ -3,13 +3,13 @@
 // Adaptive download pacing: short pauses while TIDAL answers cleanly, widening
 // pauses (and a 429 backoff floor) once the services push back.
 
-const DEFAULT_TRACK_DELAY_MS = 1000;
-const DEFAULT_RELEASE_GAP_MS = 2500;
-const DEFAULT_RATE_LIMIT_BACKOFF_MS = 4000;
+const DEFAULT_TRACK_DELAY_MS = 400;
+const DEFAULT_RELEASE_GAP_MS = 1000;
+const DEFAULT_RATE_LIMIT_BACKOFF_MS = 3000;
 const PAUSE_SLICE_MS = 250;
 // A throttle doubles the base pause; a clean streak of tracks takes one step back.
 const PACING_STRIKE_STEPS = 2;
-const PACING_DECAY_STREAK = 3;
+const PACING_DECAY_STREAK = 2;
 const PACING_IDLE_RESET_MS = 45000;
 
 function defaultDelay(ms) {

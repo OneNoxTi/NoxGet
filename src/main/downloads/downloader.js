@@ -6,12 +6,14 @@ const ffmpeg = require('fluent-ffmpeg');
 const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
 const auth = require('../auth');
 const { createLogger } = require('../logger');
-const { TIDAL_API_URL, buildTidalHeaders } = require('../tidal/http');
+const { TIDAL_API_URL, TIDAL_FALLBACK_API_URL, buildTidalHeaders } = require('../tidal/http');
 const {
   getApiCooldownUntil,
-  waitForApiSlot,
   noteApiRateLimit,
-  noteApiSuccess,
+  getPlaybackCooldownUntil,
+  waitForPlaybackSlot,
+  notePlaybackRateLimit,
+  notePlaybackSuccess,
 } = require('../tidal/rateGate');
 const {
   buildTrackTags,
@@ -323,11 +325,11 @@ function renameWithRetry(fromPath, toPath, attempts = 4) {
   throw lastError;
 }
 
-function readFlacFileStreamInfo(filePath) {
+function readFlacFileStreamInfo(filePath, maxBytes = 64) {
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(64);
+    const buf = Buffer.alloc(maxBytes);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     if (bytesRead < 42) return null;
     return parseFlacStreamInfo(buf.subarray(0, bytesRead));
@@ -340,6 +342,44 @@ function readFlacFileStreamInfo(filePath) {
       } catch {}
     }
   }
+}
+
+function isAacHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  if (buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) return true;
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    if (buf.indexOf('mp4a') !== -1) return true;
+  }
+  return false;
+}
+
+// Verifies the decrypted stream actually contains a FLAC header (`fLaC` or fMP4 `dfLa`)
+// before invoking ffmpeg, preventing AAC bytes from ever being transcoded into `.flac`.
+function verifyDownloadedFlacHeader(filePath, trackId) {
+  let fd;
+  let buf = Buffer.alloc(0);
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const probe = Buffer.alloc(16384);
+    const bytesRead = fs.readSync(fd, probe, 0, probe.length, 0);
+    buf = probe.subarray(0, bytesRead);
+  } catch (error) {
+    throw new Error(`Could not inspect downloaded stream for track ${trackId}: ${error?.message || String(error)}`);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+
+  const streamInfo = parseFlacStreamInfo(buf);
+  if (streamInfo) return streamInfo;
+
+  if (isAacHeader(buf)) {
+    throw lossyStreamError(trackId, 'binary stream header');
+  }
+  throw new Error(`Downloaded stream for track ${trackId} is not a valid FLAC file`);
 }
 
 async function probeFlacHeaderFromUrl(streamUrl, encryptionKeyB64 = null, signal = null) {
@@ -953,9 +993,12 @@ async function resolveManifestDownload(trackId, requestManifest, trackMeta = {},
 // A release folder is named before its first byte is fetched.
 const MANIFEST_CACHE_TTL_MS = 2 * 60 * 1000;
 const manifestCache = new Map();
+// Remembered per session when the legacy v1 playback route downgrades CD releases to AAC.
+let legacyDowngradesCd = false;
 
 function clearManifestCache() {
   manifestCache.clear();
+  legacyDowngradesCd = false;
 }
 
 function takeCachedManifestResult(trackId) {
@@ -967,11 +1010,339 @@ function takeCachedManifestResult(trackId) {
   return entry.result;
 }
 
-// Asks the manifest service what stream a track carries, without downloading it.
+function cacheManifestResult(trackId, result) {
+  if (manifestCache.size > 128) manifestCache.clear();
+  manifestCache.set(String(trackId), { cachedAt: Date.now(), result });
+}
+
+// Resolves a lossless download through the native v1 playback route with its own rate gate.
+async function resolveLegacyDownload(
+  trackId,
+  getApiContext,
+  trackMeta = {},
+  signal = null,
+  { retries = 2 } = {},
+) {
+  if (signal?.aborted) {
+    throw new Error('Download cancelled');
+  }
+  if (typeof getApiContext !== 'function') {
+    return { status: 'unavailable', error: null };
+  }
+
+  let ctx;
+  try {
+    ctx = await getApiContext(false);
+  } catch (error) {
+    if (signal?.aborted) throw new Error('Download cancelled');
+    return { status: 'unavailable', error };
+  }
+  if (signal?.aborted) {
+    throw new Error('Download cancelled');
+  }
+  if (!ctx.isUserToken) {
+    return {
+      status: 'unavailable',
+      error: new Error('Please sign in to your TIDAL account to download tracks.'),
+    };
+  }
+
+  let requestedQuality = 'HI_RES_LOSSLESS';
+  const buildParams = (countryCode, quality) =>
+    new URLSearchParams({
+      audioquality: quality,
+      playbackmode: 'STREAM',
+      assetpresentation: 'FULL',
+      countryCode: countryCode || 'US',
+      audiomode: 'STEREO',
+    });
+
+  const headers = buildTidalHeaders(ctx.accessToken, { clientId: auth.CLIENT_ID });
+  const createFetchSignal = () => (
+    signal
+      ? AbortSignal.any([AbortSignal.timeout(NETWORK_HEADER_TIMEOUT_MS), signal])
+      : AbortSignal.timeout(NETWORK_HEADER_TIMEOUT_MS)
+  );
+
+  const fetchPlayback = async (baseUrl, route, quality) => {
+    if (!(await waitForPlaybackSlot(signal))) {
+      throw new Error('Download cancelled');
+    }
+    const params = buildParams(ctx.countryCode, quality);
+    const targetUrl = `${baseUrl}/tracks/${trackId}/${route}?${params.toString()}`;
+    try {
+      return await fetch(targetUrl, {
+        headers,
+        signal: createFetchSignal(),
+      });
+    } catch {
+      if (signal?.aborted) {
+        throw new Error('Download cancelled');
+      }
+      throw new Error('Network error: unable to reach TIDAL stream. Please check your connection.');
+    }
+  };
+
+  let lastError = null;
+  let triedQualityDowngrade = false;
+  const maxAttempts = Math.max(1, Number(retries) + 1);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let res = null;
+    try {
+      res = await fetchPlayback(TIDAL_API_URL, 'playbackinfopostpaywall', requestedQuality);
+    } catch (error) {
+      if (signal?.aborted) throw new Error('Download cancelled');
+      lastError = error;
+      continue;
+    }
+
+    if (res.status === 401) {
+      discardResponseBody(res);
+      try {
+        ctx = await getApiContext(true);
+      } catch (error) {
+        if (signal?.aborted) throw new Error('Download cancelled');
+        return { status: 'unavailable', error };
+      }
+      if (signal?.aborted) throw new Error('Download cancelled');
+      if (!ctx.isUserToken) {
+        return {
+          status: 'unavailable',
+          error: new Error('Please sign in to your TIDAL account to download tracks.'),
+        };
+      }
+      headers.Authorization = `Bearer ${ctx.accessToken}`;
+      try {
+        res = await fetchPlayback(TIDAL_API_URL, 'playbackinfopostpaywall', requestedQuality);
+      } catch (error) {
+        if (signal?.aborted) throw new Error('Download cancelled');
+        lastError = error;
+        continue;
+      }
+    }
+
+    // Immediate failover to listen.tidal.com/v1 before cooling down the playback gate.
+    if (res.status === 429) {
+      const firstRetryAfter = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+      discardResponseBody(res);
+      try {
+        const fallbackRes = await fetchPlayback(TIDAL_FALLBACK_API_URL, 'playbackinfopostpaywall', requestedQuality);
+        res = fallbackRes;
+      } catch (error) {
+        if (signal?.aborted) throw new Error('Download cancelled');
+        notePlaybackRateLimit({ retryAfterMs: firstRetryAfter });
+        lastError = error;
+        continue;
+      }
+    }
+
+    if (!res.ok && res.status !== 429) {
+      const status = res.status;
+      discardResponseBody(res);
+      if ((status === 400 || status === 404) && !triedQualityDowngrade && requestedQuality === 'HI_RES_LOSSLESS') {
+        triedQualityDowngrade = true;
+        requestedQuality = 'LOSSLESS';
+        try {
+          res = await fetchPlayback(TIDAL_API_URL, 'playbackinfopostpaywall', requestedQuality);
+        } catch (error) {
+          if (signal?.aborted) throw new Error('Download cancelled');
+          lastError = error;
+          continue;
+        }
+      } else {
+        try {
+          res = await fetchPlayback(TIDAL_API_URL, 'playbackinfo', requestedQuality);
+        } catch (error) {
+          if (signal?.aborted) throw new Error('Download cancelled');
+          lastError = error;
+          continue;
+        }
+      }
+    }
+
+    if (res.status === 429) {
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+      discardResponseBody(res);
+      const cooldownMs = notePlaybackRateLimit({ retryAfterMs });
+      const rateErr = new Error('Tidal API rate limit exceeded (429 Rate Limit). Please wait before trying again.');
+      rateErr.status = 429;
+      lastError = rateErr;
+      logger.warn(
+        `TIDAL playback info rate-limited (429) for track ${trackId}: cooling down ` +
+          `${Math.round(cooldownMs / 1000)}s (attempt ${attempt}/${maxAttempts}).`,
+      );
+      continue;
+    }
+
+    const textResponse = await res.text();
+    if (!res.ok || textResponse.trim().startsWith('<')) {
+      if (res.status === 403 || res.status === 451) {
+        const blockedErr = new Error(`TIDAL stream request blocked (HTTP ${res.status}). Please check your connection.`);
+        blockedErr.status = res.status;
+        return { status: 'unavailable', error: blockedErr };
+      }
+      const err = new Error(`Tidal API rejected request (${res.status}): ${textResponse.slice(0, 100)}`);
+      err.status = res.status;
+      return { status: 'unavailable', error: err };
+    }
+
+    notePlaybackSuccess();
+
+    let playbackData;
+    try {
+      playbackData = JSON.parse(textResponse);
+    } catch (error) {
+      return { status: 'unavailable', error: new Error(`Invalid playback response JSON: ${error.message}`) };
+    }
+    if (playbackData.userMessage || !playbackData.manifest) {
+      return {
+        status: 'unavailable',
+        error: new Error(playbackData.userMessage || 'Playback manifest missing from server response.'),
+      };
+    }
+
+    const assetPresentation = String(
+      playbackData.assetPresentation || playbackData.assetpresentation || '',
+    )
+      .trim()
+      .toUpperCase();
+    if (assetPresentation === 'PREVIEW') return { status: 'preview' };
+
+    const manifestXml = Buffer.from(playbackData.manifest, 'base64').toString('utf8');
+    const isDashManifest = manifestXml.trim().startsWith('<?xml') || manifestXml.includes('<MPD');
+
+    const playbackAudioQuality = String(
+      playbackData.audioQuality || playbackData.audioquality || requestedQuality,
+    ).trim().toUpperCase();
+    const playbackBitDepth = Number(playbackData.bitDepth) || null;
+    let playbackSampleRate = Number(playbackData.sampleRate) || null;
+
+    if (!playbackSampleRate && isDashManifest) {
+      const sampleRateMatch = manifestXml.match(/audioSamplingRate="(\d+)"/i);
+      if (sampleRateMatch) playbackSampleRate = Number(sampleRateMatch[1]);
+    }
+
+    const isPlaybackHiRes = isHiResQuality({
+      audioQuality: playbackAudioQuality,
+      bitDepth: playbackBitDepth,
+      sampleRate: playbackSampleRate,
+      mediaTags: trackMeta.mediaTags,
+    });
+
+    if (isDashManifest) {
+      const dashQuality = parseDashStreamQuality(manifestXml);
+      if (!dashQuality || !dashQuality.isFlac) return { status: 'lossy' };
+
+      let segmentUrls;
+      try {
+        ({ segmentUrls } = await parseManifestAndExtractSegments(manifestXml));
+      } catch (error) {
+        return { status: 'unavailable', error };
+      }
+
+      let dashSampleRate = playbackSampleRate || dashQuality.sampleRate || null;
+      let dashBitDepth = playbackBitDepth || dashQuality.bitDepth || null;
+      if ((!dashBitDepth || !dashSampleRate) && dashQuality.initializationUrl && !playbackData.encryptionKey) {
+        const header = await probeFlacHeaderFromUrl(
+          dashQuality.initializationUrl.replace(/&amp;/g, '&'),
+          null,
+          signal,
+        );
+        if (header) {
+          if (!dashBitDepth && header.bitDepth) dashBitDepth = header.bitDepth;
+          if (!dashSampleRate && header.sampleRate) dashSampleRate = header.sampleRate;
+        }
+      }
+      if (!dashBitDepth) dashBitDepth = isPlaybackHiRes ? 24 : 16;
+
+      const dashIsHiRes =
+        Number(dashBitDepth) > 16 ||
+        Number(dashSampleRate) > 48000 ||
+        playbackAudioQuality === 'HI_RES_LOSSLESS';
+
+      return {
+        status: 'lossless',
+        download: {
+          isDash: true,
+          segmentUrls,
+          encryptionKey: playbackData.encryptionKey || null,
+          audioQuality: dashIsHiRes ? 'HI_RES_LOSSLESS' : 'LOSSLESS',
+          sampleRate: dashSampleRate,
+          bitDepth: dashBitDepth,
+        },
+      };
+    }
+
+    let manifest;
+    try {
+      manifest = JSON.parse(manifestXml);
+    } catch (error) {
+      return { status: 'unavailable', error: new Error(`Invalid playback manifest JSON: ${error.message}`) };
+    }
+    if (!manifest.urls || manifest.urls.length === 0) {
+      return { status: 'unavailable', error: new Error('No stream URLs found in manifest.') };
+    }
+
+    const manifestAudioQuality = String(
+      manifest.audioQuality || manifest.audioquality || '',
+    ).trim().toUpperCase();
+    const effectiveAudioQuality = manifestAudioQuality || playbackAudioQuality;
+    let effectiveBitDepth = Number(manifest.bitDepth) || playbackBitDepth;
+    let effectiveSampleRate = Number(manifest.sampleRate) || playbackSampleRate;
+    const isEffectiveHiRes = isHiResQuality({
+      audioQuality: effectiveAudioQuality,
+      bitDepth: effectiveBitDepth,
+      sampleRate: effectiveSampleRate,
+      mediaTags: trackMeta.mediaTags,
+    });
+
+    const manifestCodecs = String(manifest.codecs || '').trim();
+    const qualityReportsLossless =
+      effectiveAudioQuality === 'LOSSLESS' || effectiveAudioQuality === 'HI_RES_LOSSLESS';
+    const isLosslessStream = manifestCodecs ? /flac/i.test(manifestCodecs) : qualityReportsLossless;
+    if (!isLosslessStream) return { status: 'lossy' };
+
+    const encryptionKey = manifest.keyId || playbackData.encryptionKey || playbackData.keyId || null;
+    if ((!effectiveBitDepth || !effectiveSampleRate) && manifest.urls[0]) {
+      const header = await probeFlacHeaderFromUrl(manifest.urls[0], encryptionKey, signal);
+      if (header) {
+        if (!effectiveBitDepth && header.bitDepth) effectiveBitDepth = header.bitDepth;
+        if (!effectiveSampleRate && header.sampleRate) effectiveSampleRate = header.sampleRate;
+      }
+    }
+
+    return {
+      status: 'lossless',
+      download: {
+        isDash: false,
+        urls: manifest.urls,
+        encryptionKey,
+        audioQuality: qualityReportsLossless
+          ? effectiveAudioQuality
+          : isEffectiveHiRes
+            ? 'HI_RES_LOSSLESS'
+            : 'LOSSLESS',
+        sampleRate: effectiveSampleRate,
+        bitDepth: effectiveBitDepth || (isEffectiveHiRes ? 24 : 16),
+      },
+    };
+  }
+
+  return { status: 'unavailable', error: lastError };
+}
+
+// Asks the playback/manifest services what stream a track carries, without downloading it.
 async function probeTrackQuality(
   trackId,
   requestManifest = null,
-  { signal = null, waitThroughCooldown = false, maxAttempts = 1 } = {},
+  {
+    signal = null,
+    waitThroughCooldown = false,
+    maxAttempts = 1,
+    getApiContext = null,
+    trackMeta = {},
+  } = {},
 ) {
   const unavailable = {
     status: 'unavailable',
@@ -979,37 +1350,79 @@ async function probeTrackQuality(
     sampleRate: null,
     audioQuality: null,
   };
-  if (!waitThroughCooldown && getApiCooldownUntil() > Date.now()) {
-    return unavailable;
-  }
   const key = String(trackId);
-  let result;
-  try {
-    result = await resolveManifestDownload(
-      key,
-      resolveManifestRequester(requestManifest),
-      {},
-      signal,
-      { maxAttempts },
-    );
-  } catch {
-    return unavailable;
-  }
-  if (result?.status === 'lossless' && result.download) {
-    // A probe whose track is never downloaded must not keep its manifest forever.
-    if (manifestCache.size > 128) manifestCache.clear();
-    manifestCache.set(key, { cachedAt: Date.now(), result });
+  const trackIsHiRes = isHiResQuality(trackMeta);
+  const openApiCooling = getApiCooldownUntil() > Date.now();
+  const playbackCooling = getPlaybackCooldownUntil() > Date.now();
+  const canTryLegacy = typeof getApiContext === 'function';
+  const tryLegacyFirst =
+    canTryLegacy &&
+    (!playbackCooling || waitThroughCooldown) &&
+    (trackIsHiRes || !legacyDowngradesCd || openApiCooling);
+
+  const finalize = (result) => {
+    if (result?.status === 'lossless' && result.download) {
+      cacheManifestResult(key, result);
+      return {
+        status: 'lossless',
+        bitDepth: Number(result.download.bitDepth) || null,
+        sampleRate: Number(result.download.sampleRate) || null,
+        audioQuality: result.download.audioQuality || null,
+      };
+    }
     return {
-      status: 'lossless',
-      bitDepth: Number(result.download.bitDepth) || null,
-      sampleRate: Number(result.download.sampleRate) || null,
-      audioQuality: result.download.audioQuality || null,
+      ...unavailable,
+      status: result?.status === 'lossy' ? 'lossy' : 'unavailable',
     };
-  }
-  return {
-    ...unavailable,
-    status: result?.status === 'lossy' ? 'lossy' : 'unavailable',
   };
+
+  let sawLossyFromLegacy = false;
+  if (tryLegacyFirst) {
+    try {
+      const legacy = await resolveLegacyDownload(key, getApiContext, trackMeta, signal, {
+        retries: waitThroughCooldown ? 1 : 0,
+      });
+      if (legacy.status === 'lossless') return finalize(legacy);
+      if (legacy.status === 'preview') return unavailable;
+      if (legacy.status === 'lossy') {
+        sawLossyFromLegacy = true;
+        if (!trackIsHiRes) legacyDowngradesCd = true;
+      }
+    } catch {
+      if (signal?.aborted) return unavailable;
+    }
+  }
+
+  if (waitThroughCooldown || getApiCooldownUntil() <= Date.now()) {
+    try {
+      const manifestResult = await resolveManifestDownload(
+        key,
+        resolveManifestRequester(requestManifest),
+        trackMeta,
+        signal,
+        { maxAttempts },
+      );
+      if (manifestResult?.status === 'lossless' || manifestResult?.status === 'lossy') {
+        return finalize(manifestResult);
+      }
+    } catch {
+      if (signal?.aborted) return unavailable;
+    }
+  }
+
+  if (!tryLegacyFirst && canTryLegacy && (waitThroughCooldown || getPlaybackCooldownUntil() <= Date.now())) {
+    try {
+      const legacy = await resolveLegacyDownload(key, getApiContext, trackMeta, signal, {
+        retries: 0,
+      });
+      if (legacy.status === 'lossless') return finalize(legacy);
+      if (legacy.status === 'lossy') sawLossyFromLegacy = true;
+    } catch {
+      if (signal?.aborted) return unavailable;
+    }
+  }
+
+  return sawLossyFromLegacy ? { ...unavailable, status: 'lossy' } : unavailable;
 }
 
 async function getTrackDownloadUrl(
@@ -1025,258 +1438,93 @@ async function getTrackDownloadUrl(
     throw new Error('Download cancelled');
   }
 
-  if (!skipManifest) {
-    let manifestResult;
-    try {
-      // A probe of this track answered a moment ago: its manifest is what the
-      // download needs, and asking TIDAL again would only spend a request.
-      manifestResult = takeCachedManifestResult(trackId)
-        || await resolveManifestDownload(
+  const cached = !skipManifest ? takeCachedManifestResult(trackId) : null;
+  if (cached?.status === 'lossless' && cached.download) {
+    return cached.download;
+  }
+
+  const trackIsHiRes = isHiResQuality(trackMeta);
+  const openApiCooling = getApiCooldownUntil() > Date.now();
+  const playbackCooling = getPlaybackCooldownUntil() > Date.now();
+  const canTryLegacy = typeof getApiContext === 'function';
+  const tryLegacyFirst =
+    canTryLegacy &&
+    !playbackCooling &&
+    (trackIsHiRes || !legacyDowngradesCd || openApiCooling || skipManifest);
+  const legacyRetries = Math.max(0, Math.min(2, Number(retries) || 2));
+
+  if (tryLegacyFirst) {
+    const legacyResult = await resolveLegacyDownload(trackId, getApiContext, trackMeta, signal, {
+      retries: legacyRetries,
+    });
+    if (signal?.aborted) {
+      throw new Error('Download cancelled');
+    }
+    if (legacyResult.status === 'lossless') return legacyResult.download;
+    if (legacyResult.status === 'preview') throw previewOnlyError(trackId);
+    if (legacyResult.status === 'lossy') {
+      if (!trackIsHiRes) legacyDowngradesCd = true;
+      if (skipManifest) throw lossyStreamError(trackId, 'legacy playback manifest');
+    }
+
+    if (!skipManifest) {
+      let manifestResult = null;
+      try {
+        manifestResult = await resolveManifestDownload(
           trackId,
           resolveManifestRequester(requestManifest),
           trackMeta,
           signal,
         );
-    } catch (error) {
-      if (signal?.aborted) {
-        throw new Error('Download cancelled');
+      } catch (error) {
+        if (signal?.aborted) throw new Error('Download cancelled');
+        throw error;
       }
-      throw error;
+      if (signal?.aborted) throw new Error('Download cancelled');
+      if (manifestResult.status === 'lossless') return manifestResult.download;
+      if (manifestResult.status === 'lossy') throw lossyStreamError(trackId, 'manifest service formats');
     }
-    if (signal?.aborted) {
-      throw new Error('Download cancelled');
+
+    if (legacyResult.status === 'lossy') {
+      throw lossyStreamError(trackId, 'legacy playback manifest');
     }
-    if (manifestResult.status === 'lossless') return manifestResult.download;
-    if (manifestResult.status === 'lossy') throw lossyStreamError(trackId, 'manifest service formats');
+    throw legacyResult.error || new Error('Playback manifest missing from server response.');
   }
 
-  const requestedQuality = isHiResQuality(trackMeta) ? 'HI_RES_LOSSLESS' : 'LOSSLESS';
-  let ctx = await getApiContext(false);
-  if (signal?.aborted) {
-    throw new Error('Download cancelled');
-  }
-  if (!ctx.isUserToken) {
-    throw new Error('Please sign in to your TIDAL account to download tracks.');
-  }
-
-  const params = new URLSearchParams({
-    audioquality: requestedQuality,
-    playbackmode: 'STREAM',
-    assetpresentation: 'FULL',
-    countryCode: ctx.countryCode || 'US',
-    audiomode: 'STEREO',
-  });
-
-  const headers = buildTidalHeaders(ctx.accessToken, { clientId: auth.CLIENT_ID });
-  const createFetchSignal = () => (
-    signal
-      ? AbortSignal.any([AbortSignal.timeout(NETWORK_HEADER_TIMEOUT_MS), signal])
-      : AbortSignal.timeout(NETWORK_HEADER_TIMEOUT_MS)
-  );
-
-  // The legacy routes live on the same TIDAL API as the manifest service, so they pass the same shared gate.
-  const fetchLegacy = async (targetUrl) => {
-    if (!(await waitForApiSlot(signal))) {
-      throw new Error('Download cancelled');
-    }
+  let manifestError = null;
+  if (!skipManifest) {
     try {
-      return await fetch(targetUrl, {
-        headers,
-        signal: createFetchSignal(),
-      });
-    } catch {
-      if (signal?.aborted) {
-        throw new Error('Download cancelled');
-      }
-      throw new Error('Network error: unable to reach TIDAL stream. Please check your connection.');
-    }
-  };
-
-  let url = `${TIDAL_API_URL}/tracks/${trackId}/playbackinfopostpaywall?${params.toString()}`;
-  let res = await fetchLegacy(url);
-
-  if (res.status === 401) {
-    discardResponseBody(res);
-    res = null;
-    ctx = await getApiContext(true);
-    if (signal?.aborted) {
-      throw new Error('Download cancelled');
-    }
-    if (!ctx.isUserToken) {
-      throw new Error('Please sign in to your TIDAL account to download tracks.');
-    }
-    headers.Authorization = `Bearer ${ctx.accessToken}`;
-    params.set('countryCode', ctx.countryCode || 'US');
-    url = `${TIDAL_API_URL}/tracks/${trackId}/playbackinfopostpaywall?${params.toString()}`;
-    res = await fetchLegacy(url);
-  }
-
-  if (!res.ok && res.status !== 429) {
-    const firstStatus = res.status;
-    discardResponseBody(res);
-    res = null;
-    url = `${TIDAL_API_URL}/tracks/${trackId}/playbackinfo?${params.toString()}`;
-    try {
-      res = await fetchLegacy(url);
+      const manifestResult = await resolveManifestDownload(
+        trackId,
+        resolveManifestRequester(requestManifest),
+        trackMeta,
+        signal,
+      );
+      if (signal?.aborted) throw new Error('Download cancelled');
+      if (manifestResult.status === 'lossless') return manifestResult.download;
+      if (manifestResult.status === 'lossy') throw lossyStreamError(trackId, 'manifest service formats');
     } catch (error) {
-      if (signal?.aborted) {
-        throw new Error('Download cancelled');
-      }
-      if (firstStatus === 429) {
-        const rateErr = new Error('Tidal API rate limit exceeded (429 Rate Limit). Please wait 30–60 seconds before trying again.');
-        rateErr.status = 429;
-        throw rateErr;
-      }
-      throw error;
+      if (signal?.aborted) throw new Error('Download cancelled');
+      if (error?.code === 'LOSSY_STREAM_DISABLED') throw error;
+      manifestError = error;
     }
   }
 
-  if (res.status === 429 && retries > 0) {
-    if (signal?.aborted) {
-      throw new Error('Download cancelled');
+  if (canTryLegacy) {
+    const legacyResult = await resolveLegacyDownload(trackId, getApiContext, trackMeta, signal, {
+      retries: manifestError ? 1 : legacyRetries,
+    });
+    if (signal?.aborted) throw new Error('Download cancelled');
+    if (legacyResult.status === 'lossless') return legacyResult.download;
+    if (legacyResult.status === 'preview') throw previewOnlyError(trackId);
+    if (legacyResult.status === 'lossy') {
+      if (manifestError) throw manifestError;
+      throw lossyStreamError(trackId, 'legacy playback manifest');
     }
-    const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
-    discardResponseBody(res);
-    const cooldownMs = noteApiRateLimit({ retryAfterMs });
-    logger.warn(
-      `TIDAL playback info rate-limited (429) for track ${trackId}: cooling down ` +
-        `${Math.round(cooldownMs / 1000)}s (${retries} retry attempt(s) left).`,
-    );
-    return getTrackDownloadUrl(
-      trackId,
-      getApiContext,
-      trackMeta,
-      retries - 1,
-      requestManifest,
-      signal,
-      { skipManifest: true },
-    );
+    throw manifestError || legacyResult.error || new Error('Playback manifest missing from server response.');
   }
 
-  const textResponse = await res.text();
-  if (!res.ok || textResponse.trim().startsWith('<')) {
-    if (res.status === 403 || res.status === 451) {
-      const blockedErr = new Error(`TIDAL stream request blocked (HTTP ${res.status}). Please check your connection.`);
-      blockedErr.status = res.status;
-      throw blockedErr;
-    }
-    if (res.status === 429) {
-      const rateErr = new Error('Tidal API rate limit exceeded (429 Rate Limit). Please wait 30–60 seconds before trying again.');
-      rateErr.status = 429;
-      throw rateErr;
-    }
-    throw new Error(`Tidal API rejected request (${res.status}): ${textResponse.slice(0, 100)}`);
-  }
-
-  noteApiSuccess();
-
-  let playbackData;
-  try {
-    playbackData = JSON.parse(textResponse);
-  } catch (error) {
-    throw new Error(`Invalid playback response JSON: ${error.message}`);
-  }
-  if (playbackData.userMessage || !playbackData.manifest) {
-    throw new Error(playbackData.userMessage || 'Playback manifest missing from server response.');
-  }
-
-  const assetPresentation = String(
-    playbackData.assetPresentation || playbackData.assetpresentation || '',
-  )
-    .trim()
-    .toUpperCase();
-  // A preview is a 30-second snippet and must never be saved as a finished track.
-  if (assetPresentation === 'PREVIEW') throw previewOnlyError(trackId);
-
-  const manifestXml = Buffer.from(playbackData.manifest, 'base64').toString('utf8');
-  const isDashManifest = manifestXml.trim().startsWith('<?xml') || manifestXml.includes('<MPD');
-
-  const playbackAudioQuality = String(
-    playbackData.audioQuality || playbackData.audioquality || requestedQuality
-  ).trim().toUpperCase();
-  let playbackBitDepth = Number(playbackData.bitDepth) || null;
-  let playbackSampleRate = Number(playbackData.sampleRate) || null;
-
-  if (!playbackSampleRate && isDashManifest) {
-    const sampleRateMatch = manifestXml.match(/audioSamplingRate="(\d+)"/i);
-    if (sampleRateMatch) playbackSampleRate = Number(sampleRateMatch[1]);
-  }
-
-  const isPlaybackHiRes = isHiResQuality({
-    audioQuality: playbackAudioQuality,
-    bitDepth: playbackBitDepth,
-    sampleRate: playbackSampleRate,
-    mediaTags: trackMeta.mediaTags,
-  });
-
-  if (isDashManifest) {
-    // The legacy route downgrades CD releases to AAC 320, so the returned
-    // manifest itself decides whether this download is lossless.
-    const dashQuality = parseDashStreamQuality(manifestXml);
-    if (!dashQuality || !dashQuality.isFlac) throw lossyStreamError(trackId, 'legacy DASH manifest');
-
-    const { segmentUrls } = await parseManifestAndExtractSegments(manifestXml);
-
-    const dashSampleRate = playbackSampleRate || dashQuality.sampleRate || null;
-    const dashBitDepth = playbackBitDepth || dashQuality.bitDepth || (isPlaybackHiRes ? 24 : 16);
-    const dashIsHiRes =
-      Number(dashBitDepth) > 16 ||
-      Number(dashSampleRate) > 48000 ||
-      playbackAudioQuality === 'HI_RES_LOSSLESS';
-
-    return {
-      isDash: true,
-      segmentUrls,
-      encryptionKey: playbackData.encryptionKey || null,
-      audioQuality: dashIsHiRes ? 'HI_RES_LOSSLESS' : 'LOSSLESS',
-      sampleRate: dashSampleRate,
-      bitDepth: dashBitDepth,
-    };
-  }
-
-  let manifest;
-  try {
-    manifest = JSON.parse(manifestXml);
-  } catch (error) {
-    throw new Error(`Invalid playback manifest JSON: ${error.message}`);
-  }
-  if (!manifest.urls || manifest.urls.length === 0) {
-    throw new Error('No stream URLs found in manifest.');
-  }
-
-  const manifestAudioQuality = String(
-    manifest.audioQuality || manifest.audioquality || ''
-  ).trim().toUpperCase();
-  const effectiveAudioQuality = manifestAudioQuality || playbackAudioQuality;
-  const effectiveBitDepth = Number(manifest.bitDepth) || playbackBitDepth;
-  const effectiveSampleRate = Number(manifest.sampleRate) || playbackSampleRate;
-  const isEffectiveHiRes = isHiResQuality({
-    audioQuality: effectiveAudioQuality,
-    bitDepth: effectiveBitDepth,
-    sampleRate: effectiveSampleRate,
-    mediaTags: trackMeta.mediaTags,
-  });
-
-  // `codecs` is authoritative when TIDAL sends it (BTS manifests always do);
-  // otherwise the reported tier decides. Anything that is not FLAC is refused.
-  const manifestCodecs = String(manifest.codecs || '').trim();
-  const qualityReportsLossless =
-    effectiveAudioQuality === 'LOSSLESS' || effectiveAudioQuality === 'HI_RES_LOSSLESS';
-  const isLosslessStream = manifestCodecs ? /flac/i.test(manifestCodecs) : qualityReportsLossless;
-  if (!isLosslessStream) throw lossyStreamError(trackId, 'legacy BTS manifest');
-
-  return {
-    isDash: false,
-    urls: manifest.urls,
-    encryptionKey: manifest.keyId || playbackData.encryptionKey || playbackData.keyId || null,
-    audioQuality: qualityReportsLossless
-      ? effectiveAudioQuality
-      : isEffectiveHiRes
-        ? 'HI_RES_LOSSLESS'
-        : 'LOSSLESS',
-    sampleRate: effectiveSampleRate,
-    bitDepth: effectiveBitDepth || (isEffectiveHiRes ? 24 : 16),
-  };
+  throw manifestError || new Error('Playback manifest missing from server response.');
 }
 
 // Downloads the DASH segments of one track through an adaptive worker pool and writes them to the file in segment order.
@@ -1872,8 +2120,10 @@ async function downloadTrackToFile(
 
     if (onProgress) onProgress(0, 0, 99);
 
-    const effectiveBitDepth = trackInfo.bitDepth || trackMeta.bitDepth || null;
-    const effectiveSampleRate = trackInfo.sampleRate || trackMeta.sampleRate || null;
+    const verifiedStreamInfo = verifyDownloadedFlacHeader(tempFilePath, trackId);
+
+    const effectiveBitDepth = trackInfo.bitDepth || verifiedStreamInfo.bitDepth || trackMeta.bitDepth || null;
+    const effectiveSampleRate = trackInfo.sampleRate || verifiedStreamInfo.sampleRate || trackMeta.sampleRate || null;
     const tags = buildTrackTags({
       ...trackMeta,
       bitDepth: effectiveBitDepth,

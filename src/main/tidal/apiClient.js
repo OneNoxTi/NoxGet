@@ -28,7 +28,7 @@ const {
 const TRACK_MANIFEST_FORMATS = 'FLAC_HIRES,FLAC,AACLC,HEAACV1';
 
 // Retry through the shared cooldown gate on transient failures or 429.
-const MANIFEST_MAX_ATTEMPTS = 5;
+const MANIFEST_MAX_ATTEMPTS = 3;
 const MANIFEST_REQUEST_TIMEOUT_MS = 30000;
 const MANIFEST_TRANSIENT_BASE_DELAY_MS = 1000;
 

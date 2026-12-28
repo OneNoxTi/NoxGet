@@ -78,7 +78,13 @@ function registerDownloadHandlers({
       const probe = await downloader.probeTrackQuality(
         job.items[0].trackId,
         api.requestTrackManifest,
-        { signal, waitThroughCooldown: true, maxAttempts: 5 },
+        {
+          signal,
+          waitThroughCooldown: true,
+          maxAttempts: 3,
+          getApiContext: api.getApiContext,
+          trackMeta: job.items[0].payload || {},
+        },
       );
       if (job.cancel || signal?.aborted) {
         return false;
@@ -216,7 +222,9 @@ function registerDownloadHandlers({
   // What stream a track carries, asked before the release folder is named.
   handle('tidal:probe-track-quality', async (_event, trackId) => {
     const id = requireNumericId(trackId, 'trackId');
-    return downloader.probeTrackQuality(id, api.requestTrackManifest);
+    return downloader.probeTrackQuality(id, api.requestTrackManifest, {
+      getApiContext: api.getApiContext,
+    });
   });
 
   handle('tidal:cancel-download-job', async (_event, id) => {

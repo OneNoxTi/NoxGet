@@ -1,24 +1,10 @@
 'use strict';
 
-// Process-wide cooldown gate for TIDAL API requests (v2 manifests and legacy playback routes).
+// Independent process-wide cooldown gates for TIDAL OpenAPI v2 and Playback API v1.
 
 const { createLogger } = require('../logger');
 
 const logger = createLogger('api');
-
-const API_COOLDOWN_BASE_MS = 4000;
-const API_COOLDOWN_MAX_MS = 20000;
-const API_MIN_SPACING_MS = 900;
-const API_ADAPTIVE_SPACING_STEP_MS = 1000;
-const API_ADAPTIVE_SPACING_MAX_MS = 4000;
-const API_ADAPTIVE_DECAY_STREAK = 3;
-const API_IDLE_RESET_MS = 45000;
-
-let cooldownUntil = 0;
-let throttleStrikes = 0;
-let lastRequestAt = 0;
-let currentSpacingMs = API_MIN_SPACING_MS;
-let cleanStreak = 0;
 
 function sleep(ms, signal = null) {
   if (!(ms > 0)) return Promise.resolve();
@@ -36,94 +22,151 @@ function sleep(ms, signal = null) {
   });
 }
 
-// Progressive backoff (4s -> 8s -> 16s -> 20s); large static Retry-After headers are capped by the current step.
-function computeApiCooldownMs(retryAfterMs, strikes = 1) {
-  const count = Math.max(1, Number(strikes) || 1);
-  const stepCap = Math.min(API_COOLDOWN_MAX_MS, API_COOLDOWN_BASE_MS * Math.pow(2, count - 1));
-  const retryAfter = Number(retryAfterMs);
-  if (Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter <= stepCap) {
-    return Math.max(API_COOLDOWN_BASE_MS, Math.round(retryAfter));
+function createRateGate({
+  label = 'TIDAL API',
+  cooldownBaseMs = 3000,
+  cooldownMaxMs = 15000,
+  minSpacingMs = 600,
+  adaptiveSpacingStepMs = 600,
+  adaptiveSpacingMaxMs = 3000,
+  adaptiveDecayStreak = 2,
+  adaptiveDecayStepMs = 600,
+  idleResetMs = 45000,
+} = {}) {
+  let cooldownUntil = 0;
+  let throttleStrikes = 0;
+  let lastRequestAt = 0;
+  let currentSpacingMs = minSpacingMs;
+  let cleanStreak = 0;
+
+  // Progressive backoff capped by the current strike step so large static Retry-After headers do not stall the queue.
+  function computeCooldownMs(retryAfterMs, strikes = 1) {
+    const count = Math.max(1, Number(strikes) || 1);
+    const stepCap = Math.min(cooldownMaxMs, cooldownBaseMs * Math.pow(2, count - 1));
+    const retryAfter = Number(retryAfterMs);
+    if (Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter <= stepCap) {
+      return Math.max(cooldownBaseMs, Math.round(retryAfter));
+    }
+    return Math.max(cooldownBaseMs, Math.round(stepCap));
   }
-  return Math.max(API_COOLDOWN_BASE_MS, Math.round(stepCap));
-}
 
-// Waits until the gate allows the next TIDAL API request and claims the slot.
-async function waitForApiSlot(signal = null) {
-  for (;;) {
-    if (signal?.aborted) return false;
+  async function waitForSlot(signal = null) {
+    for (;;) {
+      if (signal?.aborted) return false;
 
+      const now = Date.now();
+      if (lastRequestAt > 0 && now - lastRequestAt >= idleResetMs && now >= cooldownUntil) {
+        throttleStrikes = 0;
+        currentSpacingMs = minSpacingMs;
+        cleanStreak = 0;
+      }
+      const earliestAllowed = Math.max(
+        cooldownUntil,
+        lastRequestAt > 0 ? lastRequestAt + currentSpacingMs : 0,
+      );
+
+      if (earliestAllowed <= now) {
+        lastRequestAt = now;
+        return true;
+      }
+
+      await sleep(earliestAllowed - now, signal);
+    }
+  }
+
+  function noteRateLimit({ retryAfterMs = null } = {}) {
     const now = Date.now();
-    if (lastRequestAt > 0 && now - lastRequestAt >= API_IDLE_RESET_MS && now >= cooldownUntil) {
-      throttleStrikes = 0;
-      currentSpacingMs = API_MIN_SPACING_MS;
-      cleanStreak = 0;
+    if (now < cooldownUntil) {
+      return cooldownUntil - now;
     }
-    const earliestAllowed = Math.max(
-      cooldownUntil,
-      lastRequestAt > 0 ? lastRequestAt + currentSpacingMs : 0,
-    );
-
-    if (earliestAllowed <= now) {
-      lastRequestAt = now;
-      return true;
-    }
-
-    await sleep(earliestAllowed - now, signal);
-  }
-}
-
-// Records a 429 answer: deduplicates concurrent 429s during an active cooldown and widens adaptive spacing.
-function noteApiRateLimit({ retryAfterMs = null } = {}) {
-  const now = Date.now();
-  if (now < cooldownUntil) {
-    return cooldownUntil - now;
-  }
-  throttleStrikes += 1;
-  cleanStreak = 0;
-  currentSpacingMs = Math.min(
-    API_ADAPTIVE_SPACING_MAX_MS,
-    currentSpacingMs + API_ADAPTIVE_SPACING_STEP_MS,
-  );
-  const cooldownMs = computeApiCooldownMs(retryAfterMs, throttleStrikes);
-  cooldownUntil = Math.max(cooldownUntil, now + cooldownMs);
-  logger.warn(
-    `TIDAL API rate-limited (HTTP 429): cooling down ${Math.round(cooldownMs / 1000)}s ` +
-      `(strike ${throttleStrikes}, spacing ${Math.round(currentSpacingMs / 100) / 10}s) before the next TIDAL request.`,
-  );
-  return cooldownMs;
-}
-
-// Records a clean answer: resets strike backoff and gradually decays adaptive spacing.
-function noteApiSuccess() {
-  if (Date.now() < cooldownUntil) return;
-  throttleStrikes = 0;
-  cleanStreak += 1;
-  if (cleanStreak >= API_ADAPTIVE_DECAY_STREAK) {
+    throttleStrikes += 1;
     cleanStreak = 0;
-    currentSpacingMs = Math.max(API_MIN_SPACING_MS, currentSpacingMs - 500);
+    currentSpacingMs = Math.min(
+      adaptiveSpacingMaxMs,
+      currentSpacingMs + adaptiveSpacingStepMs,
+    );
+    const cooldownMs = computeCooldownMs(retryAfterMs, throttleStrikes);
+    cooldownUntil = Math.max(cooldownUntil, now + cooldownMs);
+    logger.warn(
+      `${label} rate-limited (HTTP 429): cooling down ${Math.round(cooldownMs / 1000)}s ` +
+        `(strike ${throttleStrikes}, spacing ${Math.round(currentSpacingMs / 100) / 10}s) before the next request.`,
+    );
+    return cooldownMs;
   }
+
+  function noteSuccess() {
+    if (Date.now() < cooldownUntil) return;
+    throttleStrikes = 0;
+    cleanStreak += 1;
+    if (cleanStreak >= adaptiveDecayStreak) {
+      cleanStreak = 0;
+      currentSpacingMs = Math.max(minSpacingMs, currentSpacingMs - adaptiveDecayStepMs);
+    }
+  }
+
+  function getCooldownUntil() {
+    return cooldownUntil;
+  }
+
+  function reset() {
+    cooldownUntil = 0;
+    throttleStrikes = 0;
+    lastRequestAt = 0;
+    currentSpacingMs = minSpacingMs;
+    cleanStreak = 0;
+  }
+
+  return {
+    cooldownMaxMs,
+    computeCooldownMs,
+    getCooldownUntil,
+    noteRateLimit,
+    noteSuccess,
+    reset,
+    waitForSlot,
+  };
 }
 
-// Moment (epoch ms) until which TIDAL API requests must wait.
-function getApiCooldownUntil() {
-  return cooldownUntil;
-}
+const openApiGate = createRateGate({
+  label: 'TIDAL OpenAPI',
+  cooldownBaseMs: 3000,
+  cooldownMaxMs: 15000,
+  minSpacingMs: 600,
+  adaptiveSpacingStepMs: 600,
+  adaptiveSpacingMaxMs: 3000,
+  adaptiveDecayStreak: 2,
+  adaptiveDecayStepMs: 600,
+  idleResetMs: 45000,
+});
 
-// Forgets the learned cooldown and adaptive spacing.
+const playbackApiGate = createRateGate({
+  label: 'TIDAL Playback API',
+  cooldownBaseMs: 2500,
+  cooldownMaxMs: 12000,
+  minSpacingMs: 300,
+  adaptiveSpacingStepMs: 400,
+  adaptiveSpacingMaxMs: 2000,
+  adaptiveDecayStreak: 2,
+  adaptiveDecayStepMs: 400,
+  idleResetMs: 45000,
+});
+
 function resetApiRateGate() {
-  cooldownUntil = 0;
-  throttleStrikes = 0;
-  lastRequestAt = 0;
-  currentSpacingMs = API_MIN_SPACING_MS;
-  cleanStreak = 0;
+  openApiGate.reset();
+  playbackApiGate.reset();
 }
 
 module.exports = {
-  API_COOLDOWN_MAX_MS,
-  computeApiCooldownMs,
-  getApiCooldownUntil,
-  noteApiRateLimit,
-  noteApiSuccess,
+  API_COOLDOWN_MAX_MS: openApiGate.cooldownMaxMs,
+  createRateGate,
+  computeApiCooldownMs: openApiGate.computeCooldownMs,
+  getApiCooldownUntil: openApiGate.getCooldownUntil,
+  noteApiRateLimit: openApiGate.noteRateLimit,
+  noteApiSuccess: openApiGate.noteSuccess,
+  waitForApiSlot: openApiGate.waitForSlot,
+  getPlaybackCooldownUntil: playbackApiGate.getCooldownUntil,
+  notePlaybackRateLimit: playbackApiGate.noteRateLimit,
+  notePlaybackSuccess: playbackApiGate.noteSuccess,
+  waitForPlaybackSlot: playbackApiGate.waitForSlot,
   resetApiRateGate,
-  waitForApiSlot,
 };
